@@ -6,12 +6,18 @@
 
 <p align="center">
   Local Bluetooth smart lock integration for Home Assistant.<br>
-  Zero cloud dependency after initial setup.
+  Local Bluetooth with optional cloud and gateway support.
 </p>
 
 ---
 
-A [Home Assistant](https://www.home-assistant.io/) custom integration for controlling Tuya-based BLE smart door locks **entirely over local Bluetooth**. Cloud credentials are used once during setup to fetch encryption keys — after that, all lock/unlock operations, credential management, and status updates happen directly over BLE.
+A [Home Assistant](https://www.home-assistant.io/) custom integration for controlling Tuya-based BLE smart door locks. Local-only profiles use cloud credentials during setup to fetch encryption keys. Profiles with gateway status, cloud commands, or rotating check codes can also use Tuya cloud services during normal operation.
+
+## Tuya account login notifications
+
+Version 0.1.51 shares one stable app identity and a cached mobile session across pairing, gateway discovery, and cloud polling. The session survives Home Assistant restarts through Home Assistant's private Store API; the cache contains session tokens, not the account password. Protect Home Assistant backups as they can include authentication data.
+
+Only an explicit invalid/lost-session response triggers a fresh login for a read request, with one retry and a five-minute login cooldown. DNS failures and unrelated API errors do not cause new logins. Lock commands are never replayed automatically. Tuya may still send an alert for the first login or a genuinely expired/revoked session; account security notifications remain enabled.
 
 ## Supported Hardware
 

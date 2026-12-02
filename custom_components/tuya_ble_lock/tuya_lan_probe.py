@@ -8,7 +8,6 @@ import ipaddress
 import socket
 from typing import Any, Callable
 
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .const import (
     CONF_TUYA_COUNTRY,
@@ -16,7 +15,7 @@ from .const import (
     CONF_TUYA_PASSWORD,
     CONF_TUYA_REGION,
 )
-from .tuya_cloud import TuyaMobileAPIAsync
+from .mobile_session import async_get_mobile_client
 
 DEVICE_ID_KEYS = ("devId", "id", "device_id")
 LOCAL_KEY_KEYS = ("localKey", "local_key", "localkey")
@@ -511,15 +510,11 @@ async def _async_fetch_mobile_inventory(
     hass,
     credentials: dict[str, Any],
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    session = async_get_clientsession(hass)
-    client = TuyaMobileAPIAsync(session=session, region=credentials[CONF_TUYA_REGION])
-    login = await client.async_login(
-        credentials[CONF_TUYA_COUNTRY],
-        credentials[CONF_TUYA_EMAIL],
-        credentials[CONF_TUYA_PASSWORD],
+    client = await async_get_mobile_client(
+        hass, credentials[CONF_TUYA_EMAIL], credentials[CONF_TUYA_PASSWORD],
+        credentials[CONF_TUYA_COUNTRY], credentials[CONF_TUYA_REGION],
     )
-    if not login.get("success"):
-        return login, []
+    login = {"success": True}
 
     homes_resp = await client.async_get_home_list()
     homes = homes_resp.get("result", {})

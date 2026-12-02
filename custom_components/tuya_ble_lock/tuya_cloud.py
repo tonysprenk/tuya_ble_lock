@@ -181,58 +181,16 @@ class TuyaMobileAPIAsync:
         )
 
     async def async_list_devices(self, gid: int | str) -> dict:
-        request_id = str(uuid_mod.uuid4())
-        t = str(int(time.time()))
-        params: dict[str, str] = {
-            "a": "tuya.m.my.group.device.list",
-            "v": "2.0",
-            "clientId": DEFAULT_CLIENT_ID,
-            "deviceId": self.device_id,
-            "os": "Android",
-            "lang": "en",
-            "ttid": "tuyaSmart",
-            "appVersion": "7.2.8",
-            "sdkVersion": "3.29.5",
-            "time": t,
-            "requestId": request_id,
-            "gid": str(gid),
-            "postData": json.dumps({}, separators=(",", ":")),
-        }
-        if self.sid:
-            params["sid"] = self.sid
-        params["sign"] = _sign(params, self._hmac_key)
-        url = self.base_url + "/api.json"
-        headers = {"User-Agent": "TuyaSmart/7.2.8 (Android)"}
-        async with self._session.get(url, params=params, headers=headers) as resp:
-            resp.raise_for_status()
-            return await resp.json()
+        return await self._call(
+            "tuya.m.my.group.device.list", version="2.0",
+            post_data={}, extra_params={"gid": gid},
+        )
 
     async def async_get_device_dps(self, gid: int | str, device_id: str) -> dict:
-        request_id = str(uuid_mod.uuid4())
-        t = str(int(time.time()))
-        params: dict[str, str] = {
-            "a": "tuya.m.device.dp.get",
-            "v": "2.0",
-            "clientId": DEFAULT_CLIENT_ID,
-            "deviceId": self.device_id,
-            "os": "Android",
-            "lang": "en",
-            "ttid": "tuyaSmart",
-            "appVersion": "7.2.8",
-            "sdkVersion": "3.29.5",
-            "time": t,
-            "requestId": request_id,
-            "gid": str(gid),
-            "postData": json.dumps({"devId": device_id}, separators=(",", ":")),
-        }
-        if self.sid:
-            params["sid"] = self.sid
-        params["sign"] = _sign(params, self._hmac_key)
-        url = self.base_url + "/api.json"
-        headers = {"User-Agent": "TuyaSmart/7.2.8 (Android)"}
-        async with self._session.get(url, params=params, headers=headers) as resp:
-            resp.raise_for_status()
-            return await resp.json()
+        return await self._call(
+            "tuya.m.device.dp.get", version="2.0",
+            post_data={"devId": device_id}, extra_params={"gid": gid},
+        )
 
     async def async_publish_device_dps(
         self,
@@ -536,12 +494,9 @@ async def async_fetch_auth_key_only(
 
     Returns auth_key hex string. Used by standalone pairing when UUID is already known.
     """
-    session = async_get_clientsession(hass)
-    client = TuyaMobileAPIAsync(session, region=region)
-    login_resp = await client.async_login(country_code, email, password)
-    if not login_resp.get("success"):
-        error = login_resp.get("errorMsg", login_resp.get("msg", "Login failed"))
-        raise Exception(f"Tuya login failed: {error}")
+    from .mobile_session import async_get_mobile_client
+
+    client = await async_get_mobile_client(hass, email, password, country_code, region)
 
     resp = await client.async_get_ble_auth_key(device_uuid)
     if not resp.get("success"):
@@ -568,12 +523,9 @@ async def async_fetch_auth_key(
     Returns dict with keys: auth_key, uuid, local_key, device_id, name.
     If device_uuid is empty, looks up device by MAC via cloud API.
     """
-    session = async_get_clientsession(hass)
-    client = TuyaMobileAPIAsync(session, region=region)
-    login_resp = await client.async_login(country_code, email, password)
-    if not login_resp.get("success"):
-        error = login_resp.get("errorMsg", login_resp.get("msg", "Login failed"))
-        raise Exception(f"Tuya login failed: {error}")
+    from .mobile_session import async_get_mobile_client
+
+    client = await async_get_mobile_client(hass, email, password, country_code, region)
 
     cloud_info: dict = {}
     resolved_uuid = device_uuid
@@ -649,15 +601,9 @@ async def async_publish_cloud_lock_dp(
     payload: bytes,
 ) -> dict[str, Any]:
     """Publish a RAW lock DP command through Tuya cloud/mobile gateway."""
-    stable_device_id = hashlib.sha256(
-        f"tuya_ble_lock|{email}|{device_id}|{region}".encode()
-    ).hexdigest()
-    session = async_get_clientsession(hass)
-    client = TuyaMobileAPIAsync(session, region=region, device_id=stable_device_id)
-    login_resp = await client.async_login(country_code, email, password)
-    if not login_resp.get("success"):
-        error = login_resp.get("errorMsg", login_resp.get("msg", "Login failed"))
-        raise Exception(f"Tuya login failed: {error}")
+    from .mobile_session import async_get_mobile_client
+
+    client = await async_get_mobile_client(hass, email, password, country_code, region)
 
     device_info = await client.async_find_device_by_dev_id(device_id)
     if not device_info or not device_info.get("gid"):
@@ -700,15 +646,9 @@ async def async_fetch_cloud_lock_bundle(
     source_dps: tuple[int, ...] = (73, 71),
 ) -> dict[str, Any]:
     """Fetch cloud DP payloads and redacted device metadata in one login/session."""
-    stable_device_id = hashlib.sha256(
-        f"tuya_ble_lock|{email}|{device_id}|{region}".encode()
-    ).hexdigest()
-    session = async_get_clientsession(hass)
-    client = TuyaMobileAPIAsync(session, region=region, device_id=stable_device_id)
-    login_resp = await client.async_login(country_code, email, password)
-    if not login_resp.get("success"):
-        error = login_resp.get("errorMsg", login_resp.get("msg", "Login failed"))
-        raise Exception(f"Tuya login failed: {error}")
+    from .mobile_session import async_get_mobile_client
+
+    client = await async_get_mobile_client(hass, email, password, country_code, region)
 
     device_info = await client.async_find_device_by_dev_id(device_id)
     if not device_info or not device_info.get("gid"):
