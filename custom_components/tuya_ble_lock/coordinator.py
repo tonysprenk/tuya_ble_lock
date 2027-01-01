@@ -78,7 +78,11 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         self._lan_retry_after = 0.0
         self._lan_rediscover = False
         self._lan_address_source = "unresolved"
-        self.lan_status = "not_checked"
+        self._cloud_only = bool(profile.get("entities", {}).get("lock", {}).get("cloud_motor_status_only"))
+        self._normal_interval = self.update_interval
+        self._fast_poll_until = 0.0
+        self._cloud_failures = 0
+        self.lan_status = "diagnostic_only" if self._cloud_only else "not_checked"
         self.last_command_status = "not_run"
         self.last_api_code: int | None = None
         self._motor_event = asyncio.Event()
@@ -134,6 +138,8 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         changed = False
         motor_report = False
         for dp in dps:
+            if self._cloud_only and dp.get("id") == 47 and source not in ("openapi", "mobile", "shadow"):
+                continue
             if dp.get("id") == 71 and self._is_older_dp71_report(bytes(dp["raw"])):
                 _LOGGER.debug("Ignoring older DP 71 status report for %s", self._entry.title)
                 continue
@@ -271,7 +277,11 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
                 _LOGGER.warning("Status fetch failed: %s", exc)
 
     async def async_one_shot_status(self) -> None:
-        """Single-attempt status fetch at startup. No retries."""
+        """Collect initial status without issuing an operation."""
+        if self._cloud_only:
+            self._fast_poll_until = time.monotonic() + 15
+            await self.async_refresh()
+            return
         async with self._op_lock:
             opened_connection = not self._session_ready()
             try:
@@ -288,8 +298,18 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
                     self._reset_idle_timer()
 
     async def _async_update_data(self) -> dict[str, Any]:
-        """Connect to the lock and refresh all status DPs."""
+        """Refresh status without letting cached LAN data override the authoritative source."""
         async with self._op_lock:
+            if self._cloud_only:
+                before = self.motor_reports
+                await self._async_refresh_status_from_cloud()
+                if self.motor_reports == before:
+                    self._cloud_failures += 1
+                    self.update_interval = self._normal_interval
+                    raise UpdateFailed("Tuya did not supply a current motor reading")
+                self._cloud_failures = 0
+                self._update_cloud_interval()
+                return self.state
             opened_connection = False
             used_ble = False
             try:
@@ -317,6 +337,14 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
                 elif used_ble and self._session_ready():
                     self._reset_idle_timer()
         return self.state
+
+    def _update_cloud_interval(self) -> None:
+        """Poll quickly during handoffs, then return to the profile's idle interval."""
+        if self._cloud_only:
+            self.update_interval = (
+                timedelta(seconds=2) if time.monotonic() < self._fast_poll_until
+                else self._normal_interval
+            )
 
     def _session_ready(self) -> bool:
         is_ready = getattr(self._session, "is_ready", None)
@@ -364,7 +392,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         return bool(self._lock_cfg().get("gateway_status_listener"))
 
     def _gateway_lan_status_listener_enabled(self) -> bool:
-        return bool(self._lock_cfg().get("gateway_lan_status_listener"))
+        return not self._cloud_only and bool(self._lock_cfg().get("gateway_lan_status_listener"))
 
     def _gateway_lan_status_poll_seconds(self) -> float:
         value = self._lock_cfg().get("gateway_lan_status_poll_seconds", 1.0)
@@ -999,7 +1027,10 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         source_dps = self._status_sync_dps()
         if not source_dps:
             return False
-        if await self._async_refresh_status_from_openapi(source_dps):
+        before = self.motor_reports
+        if await self._async_refresh_status_from_openapi(source_dps) and (
+            not self._cloud_only or self.motor_reports != before
+        ):
             return True
         return await self._async_refresh_status_from_mobile_cloud(source_dps)
 
@@ -1198,6 +1229,9 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
 
         self.last_command_status = "pending"
         self._command_started = time.monotonic()
+        if self._cloud_only:
+            self._fast_poll_until = self._command_started + 90
+            self._update_cloud_interval()
         self._issued_ms = time.time_ns() // 1_000_000
         self._motor_event.clear()
         motor_revision = self._motor_revision
@@ -1284,7 +1318,8 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
 
         if matches():
             return True
-        self._lan_wake.set()
+        if not self._cloud_only:
+            self._lan_wake.set()
         timeout = self._gateway_control_verify_seconds()
         if timeout == 0:
             await self._async_refresh_status_from_openapi(dps)

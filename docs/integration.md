@@ -108,7 +108,7 @@ However, BLE locks only support **one active connection at a time**. This means:
 
 In practice this is rarely an issue — the integration automatically disconnects after 60 seconds of inactivity, and the app only connects briefly when you interact with it. PINs, fingerprints, and cards always work regardless of which controller is connected, since they are processed locally by the lock.
 
-For the A1 Ultra-JM, Home Assistant uses cloud commands and polls for feedback. If gateway discovery fails, set the gateway virtual ID and private IPv4 address under **Configure**. A failed operation can leave the bolt position unknown. Check the physical door before relying on an uncertain state.
+For the A1 Ultra-JM, Home Assistant uses Tuya cloud commands and cloud motor reports. Gateway LAN access is reserved for manual connectivity diagnostics. A failed operation can leave the bolt position unknown. Check the physical door before relying on an uncertain state.
 
 ## Entities
 

@@ -13,15 +13,13 @@
 
 A [Home Assistant](https://www.home-assistant.io/) custom integration for controlling Tuya-based BLE smart door locks. Local-only profiles use cloud credentials during setup to fetch encryption keys. Profiles with gateway status, cloud commands, or rotating check codes can also use Tuya cloud services during normal operation.
 
-## Gateway status and command verification (0.1.53)
+## Command verification and the A1 Ultra-JM (0.1.54)
 
-The Raykube A1 Ultra-JM uses Tuya cloud commands. Local gateway reads help confirm status. The integration identifies the gateway in the lock's Tuya home and looks for its local advertisement. It can rediscover the gateway after an address change.
+The A1 Ultra-JM uses Tuya cloud reports for bolt position. The gateway still connects the lock to Tuya. Its cached LAN readings can be stale and are used for diagnostics only. Under **Settings → Devices & services → Tuya BLE Lock → Configure**, both gateway fields are optional. The diagnostic service can use an explicit private IPv4 address or virtual ID if discovery is blocked.
 
-Under **Settings → Devices & services → Tuya BLE Lock → Configure**, leave the gateway fields blank for discovery. If there are multiple gateways, enter the gateway's virtual ID. If local discovery is blocked, enter its private IPv4 address. A DHCP reservation can keep that address stable.
+A cloud acknowledgement alone cannot confirm movement. During a command, Home Assistant checks Tuya OpenAPI, mobile status and the optional timestamped motor property concurrently. It accepts a fresh motor transition without waiting for slower reads. No additional device commands are sent by these checks.
 
-A cloud acknowledgement alone cannot confirm movement. The A1 Ultra-JM waits for a new motor transition. Local reports can interrupt a pending cloud read. During confirmation, mobile status and the optional timestamped motor property are also checked. Diagnostics show the winning source and elapsed milliseconds. No additional device commands are sent by these checks.
-
-An unconfirmed command temporarily marks the lock unavailable so HomeKit can stop displaying an operation in progress. Check the bolt physically if the state is uncertain. Two independent locked readings restore availability. Avoid repeating a command while verification is pending. An unsolicited motor report cannot mark this model unlocked.
+After a timeout, the physical position can be unknown. The control remains available while Tuya can be reached. Two fresh locked reports restore the locked state. An unsolicited motor report cannot mark this model unlocked. Check the physical door before relying on an uncertain state. Avoid repeating a command while verification is pending.
 
 Use **Download diagnostics** to check the gateway status, address source, and last command outcome. An online gateway can report a connected lock without providing its bolt position. The original diagnostic sensor IDs now show only whether a value is configured. Older history and backups can still contain sensitive values and should remain private.
 

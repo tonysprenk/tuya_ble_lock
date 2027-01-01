@@ -72,10 +72,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     coordinator = TuyaBLELockCoordinator(hass, entry, ble_device, session, profile)
 
-    # One-shot status fetch in background — single attempt, no retries.
-    entry.async_create_background_task(
-        hass, coordinator.async_one_shot_status(), "tuya_ble_lock_status"
-    )
     entry.async_create_background_task(
         hass,
         coordinator.async_start_gateway_status_listener(),
@@ -101,6 +97,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
 
     await hass.config_entries.async_forward_entry_setups(entry, platforms)
+    # Listeners must be registered before collecting motor confirmations.
+    entry.async_create_background_task(
+        hass, coordinator.async_one_shot_status(), "tuya_ble_lock_status"
+    )
     return True
 
 

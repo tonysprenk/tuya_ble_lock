@@ -571,7 +571,7 @@ class TuyaBLELockConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 class GatewayOptionsFlow(config_entries.OptionsFlowWithReload):
-    """Edit a gateway assignment without reauthenticating or pairing the lock."""
+    """Edit the gateway for local diagnostics without reauthenticating or pairing."""
 
     async def async_step_init(self, user_input=None):
         options = dict(self.config_entry.options)

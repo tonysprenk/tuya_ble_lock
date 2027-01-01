@@ -48,6 +48,9 @@ class DeviceProfilesTest(unittest.TestCase):
         lock_cfg = profile["entities"]["lock"]
 
         self.assertFalse(lock_cfg["gateway_status_listener"])
+        self.assertTrue(lock_cfg["cloud_motor_status_only"])
+        self.assertFalse(lock_cfg["gateway_lan_status_listener"])
+        self.assertTrue(lock_cfg["motor_state_unlock_requires_command"])
         self.assertEqual(lock_cfg["gateway_control_verify_seconds"], 15)
         self.assertFalse(lock_cfg["gateway_control_fallback_on_unconfirmed"])
         self.assertTrue(lock_cfg["gateway_control_verify_mobile_fallback"])

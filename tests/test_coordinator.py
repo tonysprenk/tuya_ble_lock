@@ -622,6 +622,54 @@ class TuyaBLELockCoordinatorTest(unittest.TestCase):
             self.assertIsNone(coordinator.confirmation_ms)
         asyncio.run(scenario())
 
+    def test_cloud_authority_ignores_stale_lan_and_bluetooth_motor_reports(self):
+        async def scenario():
+            coordinator, _ = self.make_strict_gateway()
+            coordinator._cloud_only = True
+            coordinator._async_refresh_status_from_gateway_lan = AsyncMock(return_value=True)
+            coordinator._async_ensure_connected = AsyncMock()
+            async def current(dps):
+                coordinator._process_dp_reports([{"id": 47, "raw": b"\x00"}], source="openapi")
+                return True
+            coordinator._async_refresh_status_from_openapi = current
+            await coordinator._async_update_data()
+            for source in ("lan", "push"):
+                coordinator._process_dp_reports([{"id": 47, "raw": b"\x01"}], source=source)
+            self.assertFalse(coordinator.state["motor_state"])
+            self.assertEqual(coordinator.motor_reports, 1)
+            self.assertEqual(coordinator._motor_source, "openapi")
+            coordinator._async_refresh_status_from_gateway_lan.assert_not_awaited()
+            coordinator._async_ensure_connected.assert_not_awaited()
+        asyncio.run(scenario())
+
+    def test_cloud_failure_does_not_substitute_a_cached_position(self):
+        async def scenario():
+            coordinator, _ = self.make_strict_gateway()
+            coordinator._cloud_only = True
+            coordinator._async_refresh_status_from_openapi = AsyncMock(return_value=True)
+            coordinator._async_refresh_status_from_mobile_cloud = AsyncMock(return_value=False)
+            coordinator._async_refresh_status_from_gateway_lan = AsyncMock(return_value=True)
+            with self.assertRaises(FakeUpdateFailed):
+                await coordinator._async_update_data()
+            coordinator._async_refresh_status_from_mobile_cloud.assert_awaited_once()
+            coordinator._async_refresh_status_from_gateway_lan.assert_not_awaited()
+        asyncio.run(scenario())
+
+    def test_cloud_startup_and_active_polling(self):
+        async def scenario():
+            coordinator, session = self.make_strict_gateway()
+            coordinator._cloud_only = True
+            coordinator.async_refresh = AsyncMock()
+            await coordinator.async_one_shot_status()
+            coordinator.async_refresh.assert_awaited_once()
+            self.assertFalse(session.sent)
+            coordinator._update_cloud_interval()
+            self.assertEqual(coordinator.update_interval.total_seconds(), 2)
+            coordinator._fast_poll_until = 0
+            coordinator._update_cloud_interval()
+            self.assertEqual(coordinator.update_interval, coordinator._normal_interval)
+        asyncio.run(scenario())
+
     def test_mobile_status_can_win_before_openapi_times_out(self):
         async def scenario():
             coordinator, _ = self.make_strict_gateway()

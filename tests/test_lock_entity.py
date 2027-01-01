@@ -159,7 +159,7 @@ class TuyaBLELockEntityTest(unittest.TestCase):
             coordinator.finish_unlock.set()
             await task
             self.assertIsNone(entity.is_locked)
-            self.assertFalse(entity.available)
+            self.assertTrue(entity.available)
             coordinator.state["motor_state"] = False
             for count in (1, 2):
                 coordinator.motor_reports = count

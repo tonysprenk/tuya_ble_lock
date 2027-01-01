@@ -19,4 +19,6 @@ async def async_get_config_entry_diagnostics(hass, entry) -> dict:
             "confirmation_ms": coordinator.confirmation_ms,
         },
         "valid_motor_reports": coordinator.motor_reports,
+        "motor_source": coordinator._motor_source,
+        "cloud_failures": coordinator._cloud_failures,
     }
