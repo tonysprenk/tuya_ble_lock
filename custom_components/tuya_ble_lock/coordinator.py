@@ -226,6 +226,10 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             if self.state.get(key) != new_val:
                 if key == "motor_state":
                     self._motor_revision += 1
+                    if self._cloud_only:
+                        # Give a changed external position a prompt second read
+                        # even when the previous poll was at the idle interval.
+                        self._fast_poll_until = max(self._fast_poll_until, time.monotonic() + 8)
                     self._motor_source = source
                     self._motor_event.set()
                 self.state[key] = new_val
@@ -1374,7 +1378,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             return self._gateway_failure("operation_rejected")
         return await self._async_verify_gateway_command(action_unlock, motor_revision)
 
-    async def _async_read_dated_motor(self, source: str) -> bool:
+    async def _async_read_dated_motor(self, source: str) -> bool | None:
         """Use an authenticated event only if it was reported after this request."""
         from . import tuya_cloud
 
@@ -1384,7 +1388,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         else:
             report = await tuya_cloud.async_read_motor_log(*args, self._issued_ms)
         if report is None:
-            return False
+            return None
         when, motor = report
         if max(self._issued_ms, self._last_event_ms) < when <= time.time_ns() // 1_000_000:
             self._last_event_ms = when
@@ -1410,7 +1414,12 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
     async def _async_watch_motor(self, source: str, dps: tuple[int, ...]) -> None:
         """Read independently so a slow server never stalls faster motor feedback."""
         delays = {"mobile": (0.25, 2, 4, 5), "shadow": (0.7, 2, 5),
-                  "report_log": (1, 2, 4, 6), "openapi": (0,) + (1,) * 14}
+                  "report_log": (2, 6), "openapi": (0,) + (1,) * 14}
+        if self._cloud_only:
+            # Dated reports can arrive after the ordinary status already
+            # matches. Keep reading them throughout the foreground timeout.
+            delays["shadow"] = (0.35,) + (1,) * 15
+            delays["openapi"] = (0, 1, 2, 3, 3, 3)
         for delay in delays[source]:
             if delay:
                 await asyncio.sleep(delay)
@@ -1421,7 +1430,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
                     await self._async_refresh_status_from_openapi(dps)
                 else:
                     found = await self._async_read_dated_motor(source)
-                    if source == "shadow" and not found and not self._cloud_only:
+                    if source == "shadow" and (found is None or (not found and not self._cloud_only)):
                         return
             except Exception as exc:
                 _LOGGER.debug("Motor check from %s failed (%s)", source, type(exc).__name__)

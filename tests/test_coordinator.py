@@ -706,6 +706,48 @@ class TuyaBLELockCoordinatorTest(unittest.TestCase):
                 self.assertFalse(c.state["motor_state"])
         asyncio.run(scenario())
 
+    def test_shadow_checks_cover_late_foreground_feedback_even_when_snapshot_already_matches(self):
+        async def scenario():
+            c, _ = self.make_strict_gateway()
+            c._cloud_only = True
+            c._process_dp_reports([{"id": 47, "raw": bytes([1])}], source="openapi")
+            c._motor_baseline = True
+            c._command_started = self.coordinator_module.time.monotonic() - 9
+            c._issued_ms = self.coordinator_module.time.time_ns() // 1_000_000 - 9000
+            c._motor_target = True
+            c.last_command_status = "awaiting_confirmation"
+            elapsed = 0
+            async def delay(value):
+                nonlocal elapsed
+                elapsed += value
+                if elapsed >= 15:
+                    raise asyncio.CancelledError
+            async def shadow(*args):
+                return (c._issued_ms + (8800 if elapsed >= 8.8 else -1000), True)
+            cloud = sys.modules["custom_components.tuya_ble_lock.tuya_cloud"]
+            with patch.object(cloud, "async_read_motor_property", side_effect=shadow, create=True), \
+                    patch.object(asyncio, "sleep", side_effect=delay):
+                with self.assertRaises(asyncio.CancelledError):
+                    await c._async_watch_motor("shadow", (47,))
+            self.assertEqual(c._last_event_ms, c._issued_ms + 8800)
+            self.assertTrue(await c._async_wait_for_motor(True, c._motor_revision, (47,)))
+            self.assertEqual(c._motor_source, "shadow")
+        asyncio.run(scenario())
+
+    def test_external_motor_change_at_idle_accelerates_second_poll(self):
+        async def scenario():
+            c, _ = self.make_strict_gateway()
+            c._cloud_only = True
+            c._normal_interval = self.coordinator_module.timedelta(seconds=60)
+            c._process_dp_reports([{"id": 47, "raw": bytes([0])}], source="openapi")
+            c._update_cloud_interval()
+            self.assertEqual(c.update_interval.total_seconds(), 2)
+            c._fast_poll_until = 0
+            c._process_dp_reports([{"id": 47, "raw": bytes([0])}], source="openapi")
+            c._update_cloud_interval()
+            self.assertEqual(c.update_interval.total_seconds(), 60)
+        asyncio.run(scenario())
+
     def test_cloud_authority_ignores_stale_lan_and_bluetooth_motor_reports(self):
         async def scenario():
             coordinator, _ = self.make_strict_gateway()

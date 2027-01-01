@@ -13,11 +13,11 @@
 
 A [Home Assistant](https://www.home-assistant.io/) custom integration for controlling Tuya-based BLE smart door locks. Local-only profiles use cloud credentials during setup to fetch encryption keys. Profiles with gateway status, cloud commands, or rotating check codes can also use Tuya cloud services during normal operation.
 
-## Command verification and the A1 Ultra-JM (0.1.55)
+## Command verification and the A1 Ultra-JM (0.1.56)
 
 The A1 Ultra-JM uses Tuya cloud reports for bolt position. The gateway still connects the lock to Tuya. Its cached LAN readings can be stale and are used for diagnostics only. Under **Settings → Devices & services → Tuya BLE Lock → Configure**, both gateway fields are optional. The diagnostic service can use an explicit private IPv4 address or virtual ID if discovery is blocked.
 
-A cloud acknowledgement alone cannot confirm movement. The integration checks OpenAPI, mobile status and, where available, Tuya's time-stamped motor property and report log. A fresh motor transition or a new matching motor event can confirm the operation. The first matching source can finish without waiting for slower reads.
+A cloud acknowledgement alone cannot confirm movement. The integration checks OpenAPI, mobile status and, where available, Tuya's time-stamped motor property and report log. A fresh motor transition or a new matching motor event can confirm the operation. The integration checks the time-stamped property about once per second throughout the initial wait. The first matching source can finish without waiting for slower reads.
 
 After the initial 15 seconds, the integration continues checking for late feedback for up to 45 seconds total from the request. It requires an acknowledged operation and either a new matching dated event or two matching reads after a change from the opposite position. A new request or restart cancels this association. The checks never repeat a door operation.
 
