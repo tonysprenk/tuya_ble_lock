@@ -416,6 +416,21 @@ class TuyaCloudTest(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_missing_ticket_is_not_a_successful_operation(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+
+        async def scenario():
+            client = self.tuya_cloud.TuyaOpenAPIAsync(
+                None, region="eu", access_id="test", access_secret="fake")
+            client.async_get_door_password_ticket = AsyncMock(return_value={"success": True, "result": {}})
+            client._request = AsyncMock()
+            reply = await client.async_operate_door_password_free("test", open_door=False)
+            self.assertFalse(reply["success"])
+            client._request.assert_not_awaited()
+
+        asyncio.run(scenario())
+
     def test_fetch_openapi_status_bundle_maps_status_codes_to_dps(self):
         async def scenario():
             module = self.tuya_cloud

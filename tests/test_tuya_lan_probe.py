@@ -5,6 +5,8 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+from types import SimpleNamespace
 
 
 INTEGRATION_DIR = Path(__file__).resolve().parents[1] / "custom_components" / "tuya_ble_lock"
@@ -141,61 +143,65 @@ class TuyaLanProbeTest(unittest.TestCase):
         self.assertIn(("updatedps", (47, 33)), child.calls)
         self.assertNotIn(("set_multiple_values",), gateway.calls + child.calls)
 
-    def test_adapter_network_discovery_keeps_only_enabled_private_lans(self):
-        adapters = [
-            {
-                "name": "end0",
-                "enabled": True,
-                "ipv4": [{"address": "192.168.2.16", "network_prefix": 24}],
-            },
-            {
-                "name": "hassio",
-                "enabled": False,
-                "ipv4": [{"address": "172.30.32.1", "network_prefix": 23}],
-            },
-            {
-                "name": "wan",
-                "enabled": True,
-                "ipv4": [{"address": "86.89.194.195", "network_prefix": 24}],
-            },
-        ]
+    def test_automatic_discovery_requires_a_matching_id_and_private_address(self):
+        def find_device(dev_id):
+            self.assertEqual(dev_id, "gateway")
+            return reply
 
-        networks = self.module.private_ipv4_networks_from_adapters(adapters)
+        for identifier, address, expected in (
+            ("other", "192.168.10.22", ""),
+            ("gateway", "8.8.8.8", ""),
+            ("gateway", "127.0.0.1", ""),
+            ("gateway", "192.168.10.22", "192.168.10.22"),
+        ):
+            reply = {"id": identifier, "ip": address}
+            with patch.dict(sys.modules, {"tinytuya": SimpleNamespace(find_device=find_device)}):
+                self.assertEqual(self.module.find_gateway_host("gateway"), expected)
 
-        self.assertEqual(networks, ("192.168.2.0/24",))
+    def test_local_ip_preferred_over_internet_ip(self):
+        device = {"localIp": "192.168.10.8", "ip": "8.8.8.8"}
+        self.assertEqual(self.module.extract_lan_details(device)["host"], device["localIp"])
 
-    def test_lan_scan_checks_private_hosts_and_reports_open_tuya_ports(self):
-        checked = []
+    def test_ambiguous_or_foreign_gateways_are_ignored(self):
+        devices = [{"devId": "lock", "gid": "home"},
+                   {"devId": "a", "gid": "home", "name": "Gateway"},
+                   {"devId": "b", "gid": "home", "name": "Gateway"},
+                   {"devId": "c", "gid": "away", "name": "Gateway"}]
+        select = self.module.select_gateway_candidate
+        self.assertIsNone(select("lock", devices))
+        self.assertIsNone(select("lock", devices, explicit_gateway_id="c"))
+        self.assertEqual(select("lock", devices, explicit_gateway_id="b"), devices[2])
+        self.assertIsNone(select("missing", devices))
 
-        def fake_probe(host, port, timeout):
-            checked.append((host, port, timeout))
-            return host == "192.168.2.2" and port == 6668
+    def test_child_cid_candidates_are_local_to_lock(self):
+        self.assertEqual(self.module.child_cid_candidates("child", device_uuid="id-a",
+                         node_id="node", explicit_child_cid="id-a"), ("id-a", "node", "child"))
 
-        result = self.module.scan_tuya_lan_ports(
-            ("192.168.2.0/30", "86.89.194.0/30"),
-            ports=(6668, 6667),
-            timeout=0.1,
-            connect_checker=fake_probe,
-            max_workers=1,
-        )
+    def test_different_online_lock_is_never_queried(self):
+        with patch.object(FakeTinyTuya.Device, "subdev_query",
+                          return_value={"data": {"online": ["other"]}}):
+            reply = self.module.read_tinytuya_gateway_status(
+                FakeTinyTuya, gateway_id="gw", host="192.168.10.8",
+                local_key="fake", child_id="child", child_cids=("mine",), status_dps=(47,))
+            self.assertEqual(reply["dps"], [])
+            self.assertFalse(reply["child_online"])
+            self.assertEqual(len(FakeTinyTuya.Device.instances), 1)
 
-        self.assertEqual(result["networks"], ["192.168.2.0/30"])
-        self.assertEqual(result["hosts_scanned"], 2)
-        self.assertEqual(result["candidates"], [{"host": "192.168.2.2", "open_ports": [6668]}])
-        self.assertIn(("192.168.2.1", 6668, 0.1), checked)
-        self.assertNotIn(("86.89.194.1", 6668, 0.1), checked)
+    def test_online_child_without_a_reading_is_not_a_bolt_confirmation(self):
+        with patch.object(FakeTinyTuya.Device, "subdev_query",
+                          return_value={"data": {"online": ["mine"]}}), \
+                patch.object(FakeTinyTuya.Device, "status", return_value=None):
+            reply = self.module.read_tinytuya_gateway_status(
+                FakeTinyTuya, gateway_id="gw", host="192.168.10.8",
+                local_key="fake", child_id="child", child_cids=("mine",), status_dps=(47,))
+            self.assertEqual(reply["dps"], [])
+            self.assertTrue(reply["child_online"])
 
-    def test_child_cid_candidates_prefer_online_gateway_cid_then_uuid(self):
-        candidates = self.module.child_cid_candidates(
-            "bf68a8zsn0m8xzib",
-            device_uuid="cdaf90aaa63d669e",
-            subdevice_query={
-                "reqType": "subdev_online_stat_report",
-                "data": {"online": ["cdaf90aaa63d669e"], "nearby": ["other"]},
-            },
-        )
-
-        self.assertEqual(candidates, ("cdaf90aaa63d669e", "other", "bf68a8zsn0m8xzib"))
+    def test_bad_motor_values_never_turn_into_a_boolean(self):
+        for value in ("false", "true", 2, -1, [], None):
+            self.assertEqual(self.module.extract_dps_from_lan_status({"dps": {"47": value}}, (47,)), [])
+        self.assertEqual(self.module.extract_dps_from_lan_status(
+            {"dps": {"47": 1}}, (47,))[0]["raw"], b"\x01")
 
     def test_extract_dps_from_lan_status_maps_requested_dps(self):
         dps = self.module.extract_dps_from_lan_status(

@@ -7,6 +7,7 @@ import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 
 INTEGRATION_DIR = Path(__file__).resolve().parents[1] / "custom_components" / "tuya_ble_lock"
@@ -489,6 +490,142 @@ class TuyaBLELockCoordinatorTest(unittest.TestCase):
                 ],
             )
 
+        asyncio.run(scenario())
+
+    def make_strict_gateway(self):
+        coordinator, session = self.make_coordinator()
+        coordinator._profile.update({
+            "status_sync_dps": [9, 47],
+            "state_map": {"47": {"key": "motor_state", "parse": "bool"}},
+        })
+        coordinator._lock_cfg().update({
+            "preferred_control": "gateway",
+            "gateway_control_fallback_on_unconfirmed": False,
+            "motor_state_unlock_requires_command": True,
+            "motor_state_true_is_unlocked": True,
+            "gateway_control_verify_seconds": 0,
+            "openapi_status_sync": True,
+        })
+        module = self.coordinator_module
+        coordinator._cloud_credentials = lambda: {
+            module.CONF_TUYA_ACCESS_ID: "test",
+            module.CONF_TUYA_ACCESS_SECRET: "fake",
+            module.CONF_TUYA_REGION: "eu",
+        }
+        return coordinator, session
+
+    def test_negative_missing_and_ambiguous_results_do_not_replay_over_ble(self):
+        async def scenario():
+            for response, outcome in (
+                ({"success": True, "result": False}, "operation_rejected"),
+                ({"success": True}, "invalid_response"),
+                ({"success": True, "result": "true"}, "invalid_response"),
+                ({"success": False, "code": 1106, "msg": "private"}, "api_rejected"),
+                (None, "api_rejected"),
+                (TimeoutError("private"), "transport_error"),
+            ):
+                coordinator, session = self.make_strict_gateway()
+                coordinator._async_refresh_status_from_openapi = AsyncMock()
+                with patch.object(self.coordinator_module, "async_operate_openapi_door",
+                                  AsyncMock(side_effect=[response])) as request:
+                    with self.assertRaises(FakeUpdateFailed) as ctx:
+                        await coordinator.async_unlock()
+                    self.assertNotIn("private", str(ctx.exception))
+                    self.assertEqual(coordinator.last_command_status, outcome)
+                    self.assertEqual(coordinator.last_api_code, 1106 if outcome == "api_rejected" and response else None)
+                    request.assert_awaited_once()
+                    coordinator._async_refresh_status_from_openapi.assert_not_awaited()
+                    self.assertEqual(session.sent, [])
+        asyncio.run(scenario())
+
+    def test_stale_missing_or_invalid_motor_data_is_never_confirmation(self):
+        async def scenario():
+            for raw in (b"\x01", b"\x02", b"", b"false", None):
+                coordinator, session = self.make_strict_gateway()
+                coordinator._process_dp_reports([{"id": 47, "raw": b"\x01"}])
+                async def refresh(dps):
+                    if raw is not None:
+                        coordinator._process_dp_reports([{"id": 47, "raw": raw}])
+                    return True
+                coordinator._async_refresh_status_from_openapi = refresh
+                with patch.object(self.coordinator_module, "async_operate_openapi_door",
+                                  AsyncMock(return_value={"success": True, "result": True})):
+                    with self.assertRaises(FakeUpdateFailed):
+                        await coordinator.async_unlock()
+                self.assertEqual(coordinator.last_command_status, "unconfirmed")
+                self.assertEqual(session.sent, [])
+        asyncio.run(scenario())
+
+    def test_fresh_motor_transition_confirms_both_directions(self):
+        async def scenario():
+            for unlock in (False, True):
+                coordinator, session = self.make_strict_gateway()
+                coordinator._process_dp_reports([{"id": 47, "raw": bytes([not unlock])}])
+                async def refresh(dps):
+                    coordinator._process_dp_reports([{"id": 47, "raw": bytes([unlock])}])
+                    return True
+                coordinator._async_refresh_status_from_openapi = refresh
+                with patch.object(self.coordinator_module, "async_operate_openapi_door",
+                                  AsyncMock(return_value={"success": True, "result": True})):
+                    await (coordinator.async_unlock() if unlock else coordinator.async_lock())
+                self.assertEqual(coordinator.last_command_status, "confirmed")
+                self.assertEqual(session.sent, [])
+        asyncio.run(scenario())
+
+    def test_lan_listener_is_owned_by_entry_and_stopped(self):
+        async def scenario():
+            coordinator, session = self.make_strict_gateway()
+            coordinator._lock_cfg()["gateway_lan_status_listener"] = True
+            coordinator.hass.is_running = True
+            coordinator._entry.async_create_background_task = lambda hass, coro, name: asyncio.create_task(coro)
+            await coordinator.async_start_gateway_lan_status_listener()
+            task = coordinator._gateway_lan_status_task
+            self.assertIsNotNone(task)
+            await coordinator.async_stop()
+            self.assertTrue(task.cancelled())
+            self.assertFalse(session.is_connected)
+        asyncio.run(scenario())
+
+    def test_diagnostics_do_not_serialize_profile_or_entry(self):
+        async def scenario():
+            coordinator, _ = self.make_strict_gateway()
+            module = importlib.import_module("custom_components.tuya_ble_lock.diagnostics")
+            entry = SimpleNamespace(runtime_data=SimpleNamespace(coordinator=coordinator))
+            result = await module.async_get_config_entry_diagnostics(None, entry)
+            self.assertEqual(result["command"]["status"], "not_run")
+            self.assertNotIn("virtual_id", str(result))
+            self.assertNotIn("check_code", str(result))
+            self.assertNotIn("fake", str(result))
+        asyncio.run(scenario())
+
+    def test_address_change_recovers_using_verified_gateway_identity(self):
+        async def scenario():
+            coordinator, _ = self.make_strict_gateway()
+            module = self.coordinator_module
+            coordinator._entry.options.update({module.CONF_GATEWAY_HOST: "192.168.10.2"})
+            coordinator._entry.data["device_uuid"] = "lock-child"
+            coordinator._lock_cfg()["gateway_lan_status_listener"] = True
+            devices = [
+                {"devId": "ty-device", "gid": "home", "localKey": "shared"},
+                {"devId": "parent", "gid": "home", "name": "Gateway", "localKey": "shared"},
+            ]
+            inventory = AsyncMock(return_value=({"success": True}, devices))
+            stubs = types.ModuleType("custom_components.tuya_ble_lock.mobile_session")
+            stubs.async_get_mobile_client = AsyncMock()
+            with patch.dict(sys.modules, {stubs.__name__: stubs}):
+                lan = importlib.import_module("custom_components.tuya_ble_lock.tuya_lan_probe")
+                with patch.object(lan, "_async_fetch_mobile_inventory", inventory), \
+                        patch.object(module, "find_gateway_host", return_value="192.168.10.8") as find:
+                    current = await coordinator._async_get_gateway_lan_status_config()
+                    self.assertEqual(current["host"], "192.168.10.2")
+                    for _ in range(3):
+                        coordinator._lan_failure("read_error")
+                    self.assertIsNone(coordinator._gateway_lan_status_config)
+                    self.assertFalse(await coordinator._async_refresh_status_from_gateway_lan())
+                    current = await coordinator._async_get_gateway_lan_status_config()
+                    self.assertEqual(current["host"], "192.168.10.8")
+                    self.assertEqual(current["child_cids"][0], "lock-child")
+                    find.assert_called_once_with("parent")
         asyncio.run(scenario())
 
     def test_gateway_control_uses_openapi_door_operate_and_verifies_status(self):

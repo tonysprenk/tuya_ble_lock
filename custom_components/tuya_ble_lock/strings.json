@@ -1,4 +1,19 @@
 {
+  "options": {
+    "step": {
+      "init": {
+        "title": "Local gateway",
+        "description": "Leave both fields empty for automatic discovery. If discovery is blocked, enter the gateway’s private IPv4 address. Use the gateway’s virtual ID to select it when several gateways share a home. These settings only affect local status reads on gateway-enabled models.",
+        "data": {
+          "gateway_lan_host": "Gateway IPv4 address",
+          "gateway_device_id": "Gateway virtual ID"
+        }
+      }
+    },
+    "error": {
+      "invalid_gateway_host": "Enter a private IPv4 address or leave the field empty."
+    }
+  },
   "config": {
     "step": {
       "bluetooth": {

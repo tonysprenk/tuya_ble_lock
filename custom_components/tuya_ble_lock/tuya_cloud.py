@@ -129,15 +129,11 @@ class TuyaMobileAPIAsync:
 
         url = self.base_url + "/api.json"
         headers = {"User-Agent": "TuyaSmart/7.2.8 (Android)"}
-        _LOGGER.debug(
-            "Tuya API call: action=%s postData=%s",
-            action,
-            _redact_cloud_log_value(params.get("postData")),
-        )
+        _LOGGER.debug("Tuya API action: %s", action)
         async with self._session.get(url, params=params, headers=headers) as resp:
             resp.raise_for_status()
             result = await resp.json(content_type=None)
-            _LOGGER.debug("Tuya API response: %s", _redact_cloud_value(result))
+            _LOGGER.debug("Tuya API success: %s", result.get("success") is True)
             return result
 
     async def async_login(self, country_code: str, email: str, password: str) -> dict:
@@ -349,7 +345,7 @@ class TuyaOpenAPIAsync:
         ) as resp:
             resp.raise_for_status()
             result = await resp.json(content_type=None)
-            _LOGGER.debug("Tuya OpenAPI response: %s", _redact_cloud_value(result))
+            _LOGGER.debug("Tuya OpenAPI success: %s", result.get("success") is True)
             return result
 
     async def async_get_token(self) -> dict[str, Any]:
@@ -416,9 +412,12 @@ class TuyaOpenAPIAsync:
     ) -> dict[str, Any]:
         """Lock or unlock a smart lock using Tuya's ticket-based OpenAPI."""
         ticket_resp = await self.async_get_door_password_ticket(device_id)
-        ticket_id = (ticket_resp.get("result") or {}).get("ticket_id")
-        if not ticket_resp.get("success") or not ticket_id:
+        if ticket_resp.get("success") is not True:
             return ticket_resp
+        ticket = ticket_resp.get("result")
+        ticket_id = ticket.get("ticket_id") if isinstance(ticket, dict) else None
+        if not isinstance(ticket_id, str) or not ticket_id.strip():
+            return {"success": False, "code": "invalid_ticket"}
 
         return await self._request(
             "POST",
@@ -534,10 +533,6 @@ async def async_fetch_auth_key(
     if device_mac:
         cloud_info = await client.async_find_device_by_mac(device_mac) or {}
         if cloud_info:
-            _LOGGER.info(
-                "Cloud device info: uuid=%s devId=%s name=%s",
-                cloud_info.get("uuid"), cloud_info.get("devId"), cloud_info.get("name"),
-            )
             if not resolved_uuid:
                 resolved_uuid = cloud_info.get("uuid", "")
 
@@ -556,7 +551,7 @@ async def async_fetch_auth_key(
         or ""
     )
     if not auth_key:
-        _LOGGER.warning("Auth key not found in API response. Result: %s", result)
+        _LOGGER.warning("Auth key missing from Tuya response")
 
     return {
         "auth_key": auth_key,
@@ -685,7 +680,7 @@ async def async_fetch_cloud_lock_bundle(
         try:
             raw_dps[int(dp_id)] = base64.b64decode(value)
         except Exception:
-            _LOGGER.debug("Failed to decode base64 cloud DP %s value %r", dp_id, value, exc_info=True)
+            _LOGGER.debug("Failed to decode cloud DP %s", dp_id)
     return {
         "raw_dps": raw_dps,
         "device_info": _redact_cloud_value(device_info.get("raw", device_info)),
@@ -716,9 +711,11 @@ async def async_fetch_openapi_status_bundle(
         access_secret=access_secret,
     )
     status_resp = await client.async_get_device_status(device_id)
-    status_items = status_resp.get("result", [])
+    if not isinstance(status_resp, dict) or status_resp.get("success") is not True:
+        raise ValueError("Tuya rejected the status request")
+    status_items = status_resp.get("result")
     if not isinstance(status_items, list):
-        raise Exception(f"Unexpected OpenAPI status response: {_redact_cloud_value(status_resp)}")
+        raise ValueError("Unexpected Tuya status format")
 
     reports = extract_dps_from_gateway_message(
         {"data": {"devId": device_id, "status": status_items}},

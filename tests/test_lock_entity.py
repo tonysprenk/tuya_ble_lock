@@ -138,6 +138,49 @@ class TuyaBLELockEntityTest(unittest.TestCase):
         entity.hass = FakeHass()
         return entity, coordinator
 
+    def make_strict_entity(self):
+        entity, coordinator = self.make_entity()
+        entity._strict_motor = True
+        entity._lock_cfg.update({"motor_state_true_is_unlocked": True,
+                                 "motor_state_unlock_requires_command": True,
+                                 "external_state_confirmations": 2})
+        coordinator.motor_reports = 0
+        coordinator.last_command_status = "not_run"
+        return entity, coordinator
+
+    def test_failed_gateway_command_does_not_claim_locked_or_replay(self):
+        async def scenario():
+            entity, coordinator = self.make_strict_entity()
+            coordinator.unlock_error = RuntimeError("unconfirmed")
+            await entity.async_unlock()
+            await coordinator.unlock_started.wait()
+            await entity.async_unlock()
+            task = entity._command_task
+            coordinator.finish_unlock.set()
+            await task
+            self.assertIsNone(entity.is_locked)
+            self.assertEqual(coordinator.unlock_count, 1)
+            self.assertIsNone(entity._command_task)
+            self.assertFalse(entity.is_unlocking)
+        asyncio.run(scenario())
+
+    def test_unrelated_updates_are_not_new_motor_confirmations(self):
+        entity, coordinator = self.make_strict_entity()
+        entity._is_locked = None
+        coordinator.state["motor_state"] = False
+        coordinator.motor_reports = 1
+        entity._handle_coordinator_update()
+        entity._handle_coordinator_update()
+        self.assertIsNone(entity.is_locked)
+        coordinator.motor_reports += 1
+        entity._handle_coordinator_update()
+        self.assertTrue(entity.is_locked)
+        coordinator.state["motor_state"] = True
+        for _ in range(3):
+            coordinator.motor_reports += 1
+            entity._handle_coordinator_update()
+        self.assertTrue(entity.is_locked)
+
     def test_unlock_returns_before_ble_command_finishes(self):
         async def scenario():
             entity, coordinator = self.make_entity()

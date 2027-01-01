@@ -161,7 +161,7 @@ class TuyaBLELockSession:
         self.is_connected = False
 
     def _on_notify(self, sender, data):
-        _LOGGER.debug("BLE NOTIFY received: len=%d hex=%s", len(data), bytes(data)[:40].hex())
+        _LOGGER.debug("BLE notification received (%d bytes)", len(data))
         self._notif_buf.append(bytes(data))
 
     def _derive_session(self, srand: bytes) -> None:
@@ -225,7 +225,7 @@ class TuyaBLELockSession:
             writes = ble_protocol.fragment(encrypted, mtu=20, protocol_version=self._protocol_version)
         _LOGGER.debug("GATT WRITE cmd=0x%04x sec=%d frags=%d", cmd, sec_flag, len(writes))
         for i, w in enumerate(writes):
-            _LOGGER.debug("  frag[%d]: len=%d hex=%s", i, len(w), w.hex())
+            _LOGGER.debug("  frag[%d]: len=%d", i, len(w))
             for attempt in range(3):
                 try:
                     await self._ensure_services_ready()
@@ -266,17 +266,9 @@ class TuyaBLELockSession:
             _LOGGER.debug("Got %d raw notifications for cmd=0x%04x", len(raw), cmd)
             # Reassemble and decrypt all notifications at once
             frames = parse_frames(self._keys, raw)
-            _LOGGER.debug("Parsed %d frames from %d notifications for cmd=0x%04x: %s",
-                            len(frames), len(raw), cmd,
-                            [(f["cmd"], f.get("data", b"")[:20].hex()) for f in frames])
+            _LOGGER.debug("Parsed %d frames for cmd=0x%04x", len(frames), cmd)
             if not frames and raw:
-                # We got data but couldn't decode — log reassembled payloads
-                payloads = ble_protocol.reassemble(raw)
-                for p in payloads:
-                    _LOGGER.warning(
-                        "Undecoded response: sec_flag=%d len=%d hex=%s",
-                        p[0] if p else -1, len(p), p[:40].hex(),
-                    )
+                _LOGGER.warning("Unable to decode response for cmd=0x%04x", cmd)
             return frames
 
     async def _handle_time_requests(self, frames: list[dict]) -> None:
@@ -339,7 +331,7 @@ class TuyaBLELockSession:
             dps = self._extract_dps_from_frame(f)
             if dps:
                 _LOGGER.debug("Extracted DPs from cmd=0x%04x: %s",
-                                f["cmd"], [(d["id"], d["raw"].hex()) for d in dps])
+                                f["cmd"], [d["id"] for d in dps])
             all_dps.extend(dps)
         if all_dps:
             self._dp_report_callback(all_dps)
@@ -477,7 +469,7 @@ class TuyaBLELockSession:
                 for f in frames:
                     if f["cmd"] == CMD_DEVICE_INFO and len(f["data"]) >= 12:
                         srand = f["data"][6:12]
-                        _LOGGER.debug("Device info OK, srand=%s", srand.hex())
+                        _LOGGER.debug("Device info received")
                         break
                 if srand:
                     break
@@ -609,12 +601,12 @@ class TuyaBLELockSession:
         await self._handle_time_requests(frames)
         results: list[dict] = []
         for f in frames:
-            _LOGGER.debug("Status frame: cmd=0x%04x data=%s", f["cmd"], f.get("data", b"")[:40].hex())
+            _LOGGER.debug("Status frame: cmd=0x%04x", f["cmd"])
             results.extend(self._extract_dps_from_frame(f))
         # Collect follow-up DP reports (5s like lock_control.py)
         extra = await self._collect(timeout=5.0)
         for f in extra:
-            _LOGGER.debug("Extra frame: cmd=0x%04x data=%s", f["cmd"], f.get("data", b"")[:40].hex())
+            _LOGGER.debug("Extra frame: cmd=0x%04x", f["cmd"])
             results.extend(self._extract_dps_from_frame(f))
         self._dispatch_dp_reports(frames + extra)
         return results
@@ -724,7 +716,7 @@ class TuyaBLELockSession:
                     if f["cmd"] == CMD_DEVICE_INFO and len(f["data"]) >= 12:
                         srand = f["data"][6:12]
                         bound = f["data"][5]
-                        _LOGGER.info("Device bound=%s, srand=%s", "YES" if bound else "NO", srand.hex())
+                        _LOGGER.info("Device bound=%s", "YES" if bound else "NO")
                         break
                 if srand:
                     break
@@ -750,9 +742,6 @@ class TuyaBLELockSession:
         uuid_bytes = self._device_uuid.encode()[:16]
         pair_data = uuid_bytes + new_login_key + new_virtual_id
         pair_data = (pair_data + b"\x00" * 44)[:44]
-
-        _LOGGER.info("Pair data: uuid=%s login_key=%s virtual_id=%s",
-                      uuid_bytes.hex(), new_login_key.hex(), new_virtual_id.hex())
 
         # Build full trial key set (matches lock_control.py trial_keys)
         new_session_key = hashlib.md5(new_login_key + srand).digest()
@@ -823,13 +812,12 @@ class TuyaBLELockSession:
                 trial_keys = dict(self._keys)
                 for mi, p0 in enumerate(p_msgs):
                     sec_byte = p0[0] if p0 else -1
-                    _LOGGER.info("  msg[%d]: sec_flag=%d len=%d hex=%s",
-                                 mi, sec_byte, len(p0), p0[:40].hex())
+                    _LOGGER.debug("Pairing response %d (%d bytes)", mi, len(p0))
                     if sec_byte == 0:
                         # Unencrypted response
                         try:
                             f = ble_protocol.TuyaBleFrame.from_bytes(p0[1:])
-                            _LOGGER.info("    cmd=0x%04X data=%s", f.code, f.data.hex())
+                            _LOGGER.debug("Pairing response cmd=0x%04X", f.code)
                             if f.code == CMD_PAIR and f.data and f.data[0] == 0x00:
                                 pair_success = True
                         except Exception as exc:
@@ -840,8 +828,7 @@ class TuyaBLELockSession:
                             try:
                                 raw_dec = ble_protocol.decrypt_frame(key, p0)
                                 f = ble_protocol.TuyaBleFrame.from_bytes(raw_dec)
-                                _LOGGER.info("    Decrypted: cmd=0x%04X data=%s",
-                                             f.code, f.data.hex() if f.data else "")
+                                _LOGGER.debug("Pairing response cmd=0x%04X", f.code)
                                 if f.code == CMD_PAIR and f.data and f.data[0] == 0x00:
                                     pair_success = True
                             except Exception as exc:
@@ -873,7 +860,7 @@ class TuyaBLELockSession:
         if not pair_success:
             raise Exception("Pairing failed — no successful response from device")
 
-        _LOGGER.info("Pair SUCCESS! login_key=%s", new_login_key.hex())
+        _LOGGER.info("Pairing succeeded")
 
         # Update keys for the new credentials
         self._login_key = new_login_key

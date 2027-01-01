@@ -74,6 +74,7 @@ def install_config_flow_stubs() -> None:
     homeassistant = sys.modules.get("homeassistant") or types.ModuleType("homeassistant")
     config_entries = types.ModuleType("homeassistant.config_entries")
     config_entries.ConfigFlow = FakeConfigFlow
+    config_entries.OptionsFlowWithReload = FakeConfigFlow
 
     const = types.ModuleType("homeassistant.const")
     const.CONF_EMAIL = "email"
@@ -81,6 +82,7 @@ def install_config_flow_stubs() -> None:
 
     core = types.ModuleType("homeassistant.core")
     core.HomeAssistant = object
+    core.callback = lambda func: func
 
     exceptions = types.ModuleType("homeassistant.exceptions")
     exceptions.HomeAssistantError = RuntimeError
@@ -187,6 +189,20 @@ class TuyaBLELockConfigFlowTest(unittest.TestCase):
             "country_code": "31",
             "region": "eu",
         }
+
+    def test_gateway_options_validate_addresses_and_preserve_credentials(self):
+        async def scenario():
+            module = self.config_flow_module
+            flow = module.TuyaBLELockConfigFlow.async_get_options_flow(None)
+            flow.config_entry = SimpleNamespace(options={"existing": "keep"})
+            for value in ("127.0.0.1", "localhost", "169.254.1.1", "8.8.8.8", "::1"):
+                response = await flow.async_step_init({module.CONF_GATEWAY_HOST: value})
+                self.assertIn(module.CONF_GATEWAY_HOST, response["errors"])
+            response = await flow.async_step_init({module.CONF_GATEWAY_HOST: "192.168.10.8"})
+            self.assertEqual(response["data"], {"existing": "keep", module.CONF_GATEWAY_HOST: "192.168.10.8"})
+            flow.config_entry.options = response["data"]
+            self.assertEqual((await flow.async_step_init({}))["data"], {"existing": "keep"})
+        asyncio.run(scenario())
 
     def test_reconfigure_saves_tuya_openapi_credentials(self):
         async def scenario():

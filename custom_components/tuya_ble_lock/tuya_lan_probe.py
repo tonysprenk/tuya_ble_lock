@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-import asyncio
-from concurrent.futures import ThreadPoolExecutor, as_completed
-import ipaddress
 import socket
-from typing import Any, Callable
+from typing import Any
 
 
 from .const import (
@@ -16,17 +13,15 @@ from .const import (
     CONF_TUYA_REGION,
 )
 from .mobile_session import async_get_mobile_client
+from .gateway_config import find_gateway_host, is_lan_host as _is_private_ipv4_host
 
 DEVICE_ID_KEYS = ("devId", "id", "device_id")
 LOCAL_KEY_KEYS = ("localKey", "local_key", "localkey")
-HOST_KEYS = ("ip", "localIp", "local_ip", "ipAddr", "ipaddr", "host", "address")
+HOST_KEYS = ("localIp", "local_ip", "ipAddr", "ipaddr", "host", "address", "ip")
 NODE_ID_KEYS = ("nodeId", "node_id", "cid", "meshId")
 GATEWAY_MARKERS = ("gateway", "网关", "bluetooth", "ble", "lan ya")
 LAN_PORTS = (6668, 6667, 6666)
 LAN_PROTOCOL_VERSIONS = (3.4, 3.5, 3.3)
-LAN_SCAN_TIMEOUT = 0.25
-LAN_SCAN_WORKERS = 64
-LAN_SCAN_MAX_HOSTS_PER_NETWORK = 254
 
 
 def _first_string(device: dict[str, Any], keys: tuple[str, ...]) -> str:
@@ -65,42 +60,31 @@ def select_gateway_candidate(
     *,
     explicit_gateway_id: str | None = None,
 ) -> dict[str, Any] | None:
-    """Choose the most likely parent gateway for a Tuya subdevice."""
-    if explicit_gateway_id:
-        for device in devices:
-            if extract_lan_details(device)["device_id"] == explicit_gateway_id:
-                return device
+    """Require one unambiguous parent from the lock's own household."""
+    lock = next((d for d in devices if extract_lan_details(d)["device_id"] == lock_device_id), None)
+    if not lock:
         return None
-
-    lock_device = None
-    for device in devices:
-        if extract_lan_details(device)["device_id"] == lock_device_id:
-            lock_device = device
-            break
-    lock_details = extract_lan_details(lock_device)
-
-    scored: list[tuple[int, dict[str, Any]]] = []
+    lock_key = extract_lan_details(lock)["local_key"]
+    candidates = []
+    shared = []
     for device in devices:
         details = extract_lan_details(device)
-        device_id = details["device_id"]
-        if not device_id or device_id == lock_device_id:
+        if not details["device_id"] or details["device_id"] == lock_device_id:
             continue
-        score = 0
-        if lock_details["local_key"] and details["local_key"] == lock_details["local_key"]:
-            score += 100
-        if not details["node_id"]:
-            score += 20
-        if _is_gateway_like(device):
-            score += 20
-        if details["host"]:
-            score += 10
-        if score:
-            scored.append((score, device))
-
-    if not scored:
-        return None
-    scored.sort(key=lambda item: item[0], reverse=True)
-    return scored[0][1]
+        if lock.get("gid") is not None and device.get("gid") != lock["gid"]:
+            continue
+        if explicit_gateway_id:
+            if details["device_id"] == explicit_gateway_id:
+                return device
+            continue
+        if details["node_id"]:
+            continue
+        if lock_key and details["local_key"] == lock_key:
+            shared.append(device)
+        elif _is_gateway_like(device):
+            candidates.append(device)
+    matches = shared or candidates
+    return matches[0] if len(matches) == 1 else None
 
 
 def _redact_device_summary(device: dict[str, Any]) -> dict[str, Any]:
@@ -145,35 +129,16 @@ def _append_unique_text(values: list[str], value: Any) -> None:
         values.append(text)
 
 
-def _subdevice_query_cids(value: Any) -> list[str]:
-    if not isinstance(value, dict):
-        return []
-    data = value.get("data")
-    if not isinstance(data, dict):
-        return []
-
-    cids: list[str] = []
-    for key in ("online", "nearby", "offline"):
-        raw_values = data.get(key)
-        if isinstance(raw_values, list):
-            for raw_value in raw_values:
-                _append_unique_text(cids, raw_value)
-    return cids
-
-
 def child_cid_candidates(
     lock_device_id: str,
     *,
     device_uuid: str = "",
     node_id: str = "",
     explicit_child_cid: str = "",
-    subdevice_query: Any = None,
 ) -> tuple[str, ...]:
     """Return likely gateway child CIDs for a Tuya BLE subdevice."""
     candidates: list[str] = []
     _append_unique_text(candidates, explicit_child_cid)
-    for cid in _subdevice_query_cids(subdevice_query):
-        _append_unique_text(candidates, cid)
     _append_unique_text(candidates, device_uuid)
     _append_unique_text(candidates, node_id)
     _append_unique_text(candidates, lock_device_id)
@@ -183,8 +148,8 @@ def child_cid_candidates(
 def _raw_bytes_from_lan_value(value: Any) -> bytes | None:
     if isinstance(value, bool):
         return b"\x01" if value else b"\x00"
-    if isinstance(value, int):
-        return int(value).to_bytes(4, "big", signed=False)
+    if isinstance(value, int) and 0 <= value <= 0xFFFFFFFF:
+        return value.to_bytes(4, "big")
     if isinstance(value, bytes):
         return value
     if isinstance(value, str):
@@ -205,6 +170,13 @@ def extract_dps_from_lan_status(status: dict[str, Any] | None, status_dps: tuple
     reports = []
     for dp_id in status_dps:
         value = dps.get(str(dp_id), dps.get(dp_id))
+        if dp_id == 47:
+            if type(value) not in (int, bool) or value not in (0, 1):
+                continue
+            value = bool(value)
+        if dp_id == 9 and isinstance(value, str):
+            from .device_profiles import BATTERY_STATE_MAP
+            value = next((bytes([k]) for k, v in BATTERY_STATE_MAP.items() if v == value), None)
         raw = _raw_bytes_from_lan_value(value)
         if raw is not None:
             reports.append({"id": dp_id, "raw": raw})
@@ -239,18 +211,25 @@ def read_tinytuya_gateway_status(
 
     try:
         subdevice_query = gateway.subdev_query()
-        cids = child_cid_candidates(
-            child_id,
-            explicit_child_cid=child_cids[0] if child_cids else "",
-            subdevice_query=subdevice_query,
-        )
-        for cid in tuple(dict.fromkeys((*cids, *child_cids, child_id))):
+        # Online/nearby also lists other locks. Only trust identifiers from this entry.
+        known = tuple(dict.fromkeys((*child_cids, child_id)))
+        data = subdevice_query.get("data") if isinstance(subdevice_query, dict) else None
+        online = data.get("online") if isinstance(data, dict) else None
+        if isinstance(online, list):
+            matching = tuple(cid for cid in known if cid in online)
+            if not matching:
+                return {"dps": [], "child_online": False}
+            known = matching
+        for cid in known:
             child = tinytuya_module.Device(child_id, cid=cid, parent=gateway)
             status = child.status()
+            if isinstance(status, dict) and status.get("cid") not in (None, cid):
+                continue
             reports = extract_dps_from_lan_status(status, status_dps)
             if reports:
                 return {"cid": cid, "status": _jsonable(status), "dps": reports}
-        return {"cid": "", "status": None, "dps": []}
+        return {"cid": "", "status": None, "dps": [],
+                "child_online": True if isinstance(online, list) else None}
     finally:
         if hasattr(gateway, "set_socketPersistent"):
             try:
@@ -305,16 +284,7 @@ def probe_tinytuya_gateway(
             attempt["gateway_status"] = _call_result(gateway.status)
             attempt["subdevice_query"] = _call_result(gateway.subdev_query)
 
-            queried_cids = child_cid_candidates(
-                child_id,
-                explicit_child_cid=child_cids[0] if child_cids else "",
-                subdevice_query=(
-                    attempt["subdevice_query"].get("value")
-                    if attempt["subdevice_query"].get("ok")
-                    else None
-                ),
-            )
-            all_cids = tuple(dict.fromkeys((*queried_cids, *child_cids, child_id)))
+            all_cids = tuple(dict.fromkeys((*child_cids, child_id)))
             subdevices = []
             for cid in all_cids:
                 child = tinytuya_module.Device(child_id, cid=cid, parent=gateway)
@@ -340,170 +310,6 @@ def probe_tinytuya_gateway(
                     pass
         attempts.append(attempt)
     return {"attempts": attempts}
-
-
-def _is_private_ipv4_host(host: str) -> bool:
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return (
-        ip.version == 4
-        and ip.is_private
-        and not ip.is_loopback
-        and not ip.is_link_local
-        and not ip.is_multicast
-        and not ip.is_unspecified
-    )
-
-
-def _network_from_ipv4(address: str, prefix: Any) -> str | None:
-    if not address:
-        return None
-    try:
-        if "/" in address and prefix in (None, ""):
-            interface = ipaddress.ip_interface(address)
-        else:
-            interface = ipaddress.ip_interface(f"{address}/{prefix}")
-    except (TypeError, ValueError):
-        return None
-
-    ip = interface.ip
-    if not _is_private_ipv4_host(str(ip)):
-        return None
-
-    network = interface.network
-    if network.prefixlen < 24:
-        network = ipaddress.ip_network(f"{ip}/24", strict=False)
-    return str(network)
-
-
-def private_ipv4_networks_from_adapters(adapters: list[dict[str, Any]]) -> tuple[str, ...]:
-    """Extract bounded private IPv4 networks from HA network adapter metadata."""
-    networks: list[str] = []
-    seen: set[str] = set()
-    for adapter in adapters:
-        if adapter.get("enabled") is False:
-            continue
-        name = str(adapter.get("name", "")).lower()
-        if name.startswith(("lo", "docker", "veth", "br-")) or name in {"hassio"}:
-            continue
-        for ipv4 in adapter.get("ipv4") or ():
-            if not isinstance(ipv4, dict):
-                continue
-            prefix = ipv4.get("network_prefix", ipv4.get("prefix"))
-            network = _network_from_ipv4(str(ipv4.get("address", "")), prefix)
-            if network and network not in seen:
-                seen.add(network)
-                networks.append(network)
-    return tuple(networks)
-
-
-def _psutil_adapters() -> list[dict[str, Any]]:
-    try:
-        import psutil
-    except ImportError:
-        return []
-
-    adapters = []
-    for name, addrs in psutil.net_if_addrs().items():
-        ipv4 = []
-        for addr in addrs:
-            if addr.family != socket.AF_INET:
-                continue
-            prefix = None
-            if addr.netmask:
-                try:
-                    prefix = ipaddress.ip_network(f"0.0.0.0/{addr.netmask}").prefixlen
-                except ValueError:
-                    prefix = None
-            ipv4.append({"address": addr.address, "network_prefix": prefix or 24})
-        adapters.append({"name": name, "enabled": True, "ipv4": ipv4})
-    return adapters
-
-
-async def async_get_private_ipv4_networks(hass) -> tuple[str, ...]:
-    """Return private LAN networks HA can use for local discovery."""
-    try:
-        from homeassistant.components import network
-
-        adapters = await network.async_get_adapters(hass)
-    except Exception:
-        adapters = _psutil_adapters()
-    return private_ipv4_networks_from_adapters(adapters)
-
-
-def _tcp_port_open(host: str, port: int, timeout: float) -> bool:
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
-
-
-def _scan_hosts_for_network(network: ipaddress.IPv4Network, max_hosts: int) -> list[str]:
-    hosts = []
-    for host in network.hosts():
-        hosts.append(str(host))
-        if len(hosts) >= max_hosts:
-            break
-    return hosts
-
-
-def scan_tuya_lan_ports(
-    networks: tuple[str, ...],
-    *,
-    ports: tuple[int, ...] = LAN_PORTS,
-    timeout: float = LAN_SCAN_TIMEOUT,
-    connect_checker: Callable[[str, int, float], bool] = _tcp_port_open,
-    max_workers: int = LAN_SCAN_WORKERS,
-    max_hosts_per_network: int = LAN_SCAN_MAX_HOSTS_PER_NETWORK,
-) -> dict[str, Any]:
-    """Scan bounded private LAN ranges for hosts with common Tuya LAN ports open."""
-    parsed_networks: list[ipaddress.IPv4Network] = []
-    for network_text in networks:
-        try:
-            network = ipaddress.ip_network(network_text, strict=False)
-        except ValueError:
-            continue
-        if network.version != 4 or not network.is_private:
-            continue
-        parsed_networks.append(network)
-
-    hosts: list[str] = []
-    for network in parsed_networks:
-        hosts.extend(_scan_hosts_for_network(network, max_hosts_per_network))
-
-    open_by_host: dict[str, list[int]] = {}
-    max_workers = max(1, min(max_workers, max(len(hosts) * len(ports), 1)))
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {
-            executor.submit(connect_checker, host, port, timeout): (host, port)
-            for host in hosts
-            for port in ports
-        }
-        for future in as_completed(futures):
-            host, port = futures[future]
-            try:
-                is_open = future.result()
-            except Exception:
-                is_open = False
-            if is_open:
-                open_by_host.setdefault(host, []).append(port)
-
-    candidates = [
-        {"host": host, "open_ports": sorted(open_ports)}
-        for host, open_ports in sorted(
-            open_by_host.items(),
-            key=lambda item: ipaddress.ip_address(item[0]),
-        )
-    ]
-    return {
-        "networks": [str(network) for network in parsed_networks],
-        "ports": list(ports),
-        "hosts_scanned": len(hosts),
-        "candidates": candidates,
-    }
 
 
 async def _async_fetch_mobile_inventory(
@@ -584,7 +390,7 @@ async def async_probe_gateway_lan(
     gateway_details = extract_lan_details(gateway_device)
     gateway_host = host or gateway_details["host"]
     local_key = gateway_details["local_key"] or lock_details["local_key"]
-    gateway_id = gateway_details["device_id"] or gateway_device_id or ""
+    gateway_id = gateway_details["device_id"]
     child_cids = child_cid_candidates(
         lock_device_id,
         explicit_child_cid=child_cid,
@@ -593,20 +399,13 @@ async def async_probe_gateway_lan(
     )
 
     metadata_host = gateway_host
-    if not host and gateway_host and not _is_private_ipv4_host(gateway_host):
-        result["cloud_host_skipped"] = gateway_host
+    if gateway_host and not _is_private_ipv4_host(gateway_host):
+        if host:
+            raise ValueError("A private IPv4 gateway address is required")
         gateway_host = ""
 
-    if not host and not gateway_host:
-        networks = await async_get_private_ipv4_networks(hass)
-        result["lan_networks"] = list(networks)
-        discovery = await hass.async_add_executor_job(
-            scan_tuya_lan_ports,
-            networks,
-        )
-        result["lan_discovery"] = discovery
-        if discovery["candidates"]:
-            gateway_host = discovery["candidates"][0]["host"]
+    if not gateway_host and gateway_id:
+        gateway_host = await hass.async_add_executor_job(find_gateway_host, gateway_id)
 
     result["probe_input"] = {
         "gateway_id": gateway_id,

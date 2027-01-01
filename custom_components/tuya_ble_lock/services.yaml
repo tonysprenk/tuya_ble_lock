@@ -187,7 +187,7 @@ probe_gateway_lan:
         text:
     host:
       name: Gateway host
-      description: Optional gateway LAN IP or hostname override.
+      description: Optional private IPv4 address of the gateway.
       required: false
       selector:
         text:
@@ -212,8 +212,8 @@ probe_gateway_lan:
 probe_openapi_status:
   name: Probe OpenAPI status
   description: >
-    Run read-only diagnostics against Tuya OpenAPI and return the current raw
-    status list plus any mapped lock DPs. This does not lock or unlock the door.
+    Return status field names, types and selected non-credential values from
+    Tuya OpenAPI. This does not lock or unlock the door.
   fields:
     device_id:
       name: Lock device

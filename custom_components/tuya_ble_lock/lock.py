@@ -46,6 +46,11 @@ class TuyaBLELock(TuyaBLELockEntity, LockEntity, RestoreEntity):
         runtime_data = getattr(entry, "runtime_data", None)
         profile = getattr(runtime_data, "profile", {}) if runtime_data else {}
         self._lock_cfg = profile.get("entities", {}).get("lock", {})
+        self._strict_motor = bool(self._lock_cfg.get("motor_state_unlock_requires_command"))
+        self._seen_motor_reports = 0
+        self._removing = False
+        if self._strict_motor:
+            self._is_locked = None  # The previous process cannot vouch for the current bolt.
 
     @property
     def unique_id(self) -> str:
@@ -53,10 +58,12 @@ class TuyaBLELock(TuyaBLELockEntity, LockEntity, RestoreEntity):
 
     @property
     def icon(self) -> str:
+        if self.is_locked is None:
+            return "mdi:lock-question"
         return "mdi:lock" if self.is_locked else "mdi:lock-open"
 
     @property
-    def is_locked(self) -> bool:
+    def is_locked(self) -> bool | None:
         return self._is_locked
 
     @property
@@ -67,11 +74,30 @@ class TuyaBLELock(TuyaBLELockEntity, LockEntity, RestoreEntity):
     def is_unlocking(self) -> bool:
         return self._unlocking
 
+    @property
+    def extra_state_attributes(self):
+        if self._strict_motor:
+            return {"last_command_status": self.coordinator.last_command_status}
+        return None
+
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
+        if self._strict_motor:
+            return
         last = await self.async_get_last_state()
         if last and last.state in ("locked", "unlocked"):
             self._is_locked = last.state == "locked"
+
+    async def async_will_remove_from_hass(self) -> None:
+        self._removing = True
+        self._queued_target_locked = None
+        tasks = [task for task in (self._command_task, self._safety_relock_task)
+                 if task is not None and not task.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await super().async_will_remove_from_hass()
 
     def _command_in_progress(self) -> bool:
         return self._command_task is not None and not self._command_task.done()
@@ -96,6 +122,8 @@ class TuyaBLELock(TuyaBLELockEntity, LockEntity, RestoreEntity):
         )
 
     def _queue_or_start_command(self, target_locked: bool) -> None:
+        if self._removing:
+            return
         if not target_locked:
             self._cancel_safety_relock_monitor()
         self._set_pending_state(target_locked)
@@ -203,6 +231,16 @@ class TuyaBLELock(TuyaBLELockEntity, LockEntity, RestoreEntity):
         locked, source = self._coordinator_locked_state()
         target_name = "locked" if target_locked else "unlocked"
 
+        if locked is None and self._strict_motor:
+            # A queued opposite request may already have changed the pending flags.
+            if (self.coordinator.last_command_status == "confirmed"
+                    and self.coordinator.state.get("motor_state") is (not target_locked)):
+                locked, source = target_locked, "motor_state"
+            else:
+                self._is_locked = None
+                self._clear_external_state_candidate()
+                return
+
         if locked is None:
             self._is_locked = target_locked
             self._clear_external_state_candidate()
@@ -308,12 +346,15 @@ class TuyaBLELock(TuyaBLELockEntity, LockEntity, RestoreEntity):
         return True
 
     async def _async_run_command(self, action_name: str, command, target_locked: bool) -> None:
+        completed = False
         try:
             await asyncio.wait_for(
                 command(),
                 timeout=LOCK_COMMAND_TIMEOUT_SECONDS,
             )
         except asyncio.TimeoutError:
+            if self._strict_motor:
+                self.coordinator.last_command_status = "timeout"
             _LOGGER.warning(
                 "Timed out %s %s after %ds",
                 action_name,
@@ -321,20 +362,27 @@ class TuyaBLELock(TuyaBLELockEntity, LockEntity, RestoreEntity):
                 LOCK_COMMAND_TIMEOUT_SECONDS,
             )
         except Exception as exc:
-            _LOGGER.warning("Failed to %s %s: %s", action_name, self._mac, exc)
+            _LOGGER.warning("Failed to %s (%s): %s", action_name, type(exc).__name__,
+                            getattr(self.coordinator, "last_command_status", "failed"))
         else:
             self._apply_command_success_state(action_name, target_locked)
+            completed = True
         finally:
-            if action_name == "lock":
-                self._locking = False
-            else:
-                self._unlocking = False
-            self.async_write_ha_state()
+            self._locking = self._unlocking = False
+            if self._strict_motor and not completed:
+                self._is_locked = None
+                self._clear_external_state_candidate()
+                self._seen_motor_reports = self.coordinator.motor_reports
+            if not self._removing:
+                self.async_write_ha_state()
             if self._command_task is asyncio.current_task():
                 self._command_task = None
                 queued_target = self._queued_target_locked
                 self._queued_target_locked = None
-                if queued_target is not None and queued_target != self._is_locked:
+                # A failed operation may still have reached the motor. Never replay
+                # an unlock or a duplicate request after an ambiguous failure.
+                if (queued_target is not None and queued_target != self._is_locked
+                        and (completed or (queued_target and not target_locked))):
                     self._queue_or_start_command(queued_target)
 
     async def async_lock(self, **kwargs) -> None:
@@ -354,8 +402,16 @@ class TuyaBLELock(TuyaBLELockEntity, LockEntity, RestoreEntity):
         - auto_lock=False (passage ON) = lock is unlocked
         - auto_lock=True (passage OFF) = lock is locked
         """
+        if self._strict_motor:
+            sequence = self.coordinator.motor_reports
+            if sequence == self._seen_motor_reports or self._command_in_progress():
+                super()._handle_coordinator_update()
+                return
+            self._seen_motor_reports = sequence
         locked, source = self._coordinator_locked_state()
         if locked is not None:
             self._apply_external_locked_state(locked, source)
+        elif self._strict_motor:
+            self._clear_external_state_candidate()
 
         super()._handle_coordinator_update()

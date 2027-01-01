@@ -11,7 +11,7 @@ import voluptuous as vol
 
 from homeassistant import config_entries
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.components import bluetooth
 
@@ -29,7 +29,10 @@ from .const import (
     CONF_TUYA_REGION,
     CONF_TUYA_ACCESS_ID,
     CONF_TUYA_ACCESS_SECRET,
+    CONF_GATEWAY_HOST,
+    CONF_GATEWAY_ID,
 )
+from .gateway_config import is_lan_host
 from .device_profiles import async_get_profile_choices
 from .tuya_cloud import async_fetch_auth_key, async_fetch_auth_key_only
 
@@ -79,6 +82,11 @@ def _normalize_mac(mac: str | None) -> str:
 
 class TuyaBLELockConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     VERSION = 1
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry):
+        return GatewayOptionsFlow()
 
     def __init__(self):
         self._discovered_device = None
@@ -559,4 +567,31 @@ class TuyaBLELockConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             form_step_id="reconfigure",
             success_reason="reconfigure_successful",
             failed_reason="reconfigure_failed",
+        )
+
+
+class GatewayOptionsFlow(config_entries.OptionsFlowWithReload):
+    """Edit a gateway assignment without reauthenticating or pairing the lock."""
+
+    async def async_step_init(self, user_input=None):
+        options = dict(self.config_entry.options)
+        errors = {}
+        if user_input is not None:
+            for key in (CONF_GATEWAY_HOST, CONF_GATEWAY_ID):
+                value = user_input.get(key, "").strip()
+                if value:
+                    options[key] = value
+                else:
+                    options.pop(key, None)
+            if CONF_GATEWAY_HOST in options and not is_lan_host(options[CONF_GATEWAY_HOST]):
+                errors[CONF_GATEWAY_HOST] = "invalid_gateway_host"
+            else:
+                return self.async_create_entry(title="", data=options)
+        return self.async_show_form(
+            step_id="init",
+            data_schema=vol.Schema({
+                vol.Optional(key, description={"suggested_value": options.get(key, "")}): str
+                for key in (CONF_GATEWAY_HOST, CONF_GATEWAY_ID)
+            }),
+            errors=errors,
         )

@@ -74,7 +74,7 @@ class TuyaBLEBatterySensor(TuyaBLELockEntity, SensorEntity, RestoreEntity):
 
 
 class TuyaBLEDiagnosticSensor(TuyaBLELockEntity, SensorEntity):
-    """Exposes config entry secrets as diagnostic sensors for CLI/API access."""
+    """Keep the original entity IDs without publishing credentials or identifiers."""
 
     _attr_entity_category = EntityCategory.DIAGNOSTIC
 
@@ -94,5 +94,5 @@ class TuyaBLEDiagnosticSensor(TuyaBLELockEntity, SensorEntity):
         return True
 
     @property
-    def native_value(self) -> str | None:
-        return self._entry.data.get(self._conf_key)
+    def native_value(self) -> str:
+        return "configured" if self._entry.data.get(self._conf_key) else "missing"

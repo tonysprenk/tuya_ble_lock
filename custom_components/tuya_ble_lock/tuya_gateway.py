@@ -104,6 +104,10 @@ def _raw_bytes_from_status_value(
     dp_id: int | None = None,
     status_code: str | None = None,
 ) -> bytes | None:
+    if dp_id == 47:
+        if type(value) in (int, bool) and value in (0, 1):
+            return bytes([int(value)])
+        return None
     if dp_id == 71 and status_code in _DP71_MANUAL_LOCK_CODES:
         locked = _manual_lock_status_value(value)
         if locked is not None:
@@ -114,7 +118,7 @@ def _raw_bytes_from_status_value(
             return bytes([battery_state])
     if isinstance(value, bool):
         return b"\x01" if value else b"\x00"
-    if isinstance(value, int):
+    if isinstance(value, int) and 0 <= value <= 0xFFFFFFFF:
         return int(value).to_bytes(4, "big", signed=False)
     if isinstance(value, str):
         if not value:

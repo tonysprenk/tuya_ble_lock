@@ -85,7 +85,7 @@ def install_service_stubs(events) -> None:
     async def async_fetch_openapi_status_bundle(*args, **kwargs):
         events.append(("openapi_status", kwargs))
         return {
-            "raw_dps": {71: b"\x00\x01"},
+            "raw_dps": {71: b"\x00\x01", 47: b"\x00"},
             "status_summary": [("manual_lock", "bool")],
             "status_response": {"success": True, "result": []},
         }
@@ -111,7 +111,7 @@ def install_service_stubs(events) -> None:
 
 
 class TuyaBLELockServicesTest(unittest.TestCase):
-    def test_probe_openapi_status_returns_raw_status_and_mapped_dps(self):
+    def test_probe_openapi_status_excludes_raw_records_and_credentials(self):
         async def scenario():
             events = []
             install_service_stubs(events)
@@ -145,7 +145,9 @@ class TuyaBLELockServicesTest(unittest.TestCase):
             self.assertEqual(events[0][1]["status_code_map"], {"manual_lock": 71})
             self.assertEqual(events[0][1]["source_dps"], (33, 47, 71))
             self.assertEqual(response["status_summary"], [("manual_lock", "bool")])
-            self.assertEqual(response["mapped_dps"], {71: "0001"})
+            self.assertEqual(response["mapped_dps"], {47: "00"})
+            self.assertNotIn("status_response", response)
+            self.assertNotIn("device_id", response)
 
         asyncio.run(scenario())
 

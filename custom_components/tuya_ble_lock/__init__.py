@@ -106,8 +106,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     data: TuyaBLELockData = entry.runtime_data
-    await data.coordinator.async_stop_ble_advertisement_listener()
-    await data.coordinator.async_stop_gateway_lan_status_listener()
-    await data.coordinator.async_stop_gateway_status_listener()
-    await data.coordinator._session.async_disconnect()
-    return await hass.config_entries.async_unload_platforms(entry, data.platforms)
+    if not await hass.config_entries.async_unload_platforms(entry, data.platforms):
+        return False
+    await data.coordinator.async_stop()
+    return True

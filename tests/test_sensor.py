@@ -103,6 +103,15 @@ class TuyaBLEBatterySensorTest(unittest.TestCase):
         )
         return self.sensor_module.TuyaBLEBatterySensor(coordinator, entry)
 
+    def test_diagnostics_do_not_publish_entry_values(self):
+        for key, name, suffix in self.sensor_module._DIAG_KEYS:
+            entry = SimpleNamespace(data={"device_mac": "fake", key: "private-value"})
+            sensor = self.sensor_module.TuyaBLEDiagnosticSensor(SimpleNamespace(), entry, key, name, suffix)
+            self.assertEqual(sensor.native_value, "configured")
+            self.assertEqual(sensor.unique_id, "fake_" + suffix)
+            entry.data.pop(key)
+            self.assertEqual(sensor.native_value, "missing")
+
     def test_battery_state_overrides_restored_percent(self):
         sensor = self.make_sensor({"battery_percent": 50, "battery_state": "low"})
 

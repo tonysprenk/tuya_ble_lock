@@ -423,17 +423,43 @@ async def async_register_services(hass: HomeAssistant) -> None:
 
         from .tuya_lan_probe import async_probe_gateway_lan
 
-        return await async_probe_gateway_lan(
+        probe = await async_probe_gateway_lan(
             hass,
             credentials=credentials,
             lock_device_id=lock_device_id,
             device_uuid=entry.data.get(CONF_DEVICE_UUID, ""),
             child_cid=call.data.get("child_cid", ""),
-            gateway_device_id=call.data.get("gateway_device_id"),
-            host=call.data.get("host"),
+            gateway_device_id=call.data.get("gateway_device_id") or entry.options.get("gateway_device_id"),
+            host=call.data.get("host") or entry.options.get("gateway_lan_host"),
             status_dps=coordinator._status_sync_dps(),
             timeout=call.data["timeout"],
         )
+
+        # The gateway may return every device in the account and raw lock records.
+        # Publish only connectivity and the presence of the intended child's DPs.
+        expected = set(probe.get("probe_input", {}).get("child_cids", ()))
+        versions = []
+        for attempt in probe.get("tinytuya", {}).get("attempts", []):
+            query = attempt.get("subdevice_query", {}).get("value") or {}
+            data = query.get("data") if isinstance(query, dict) else None
+            online = data.get("online") if isinstance(data, dict) else None
+            received = set()
+            for item in attempt.get("subdevices", []):
+                if item.get("cid") not in expected:
+                    continue
+                reply = item.get("status", {}).get("value")
+                if isinstance(reply, dict) and isinstance(reply.get("dps"), dict):
+                    received.update(str(dp) for dp in reply["dps"] if str(dp).isdigit())
+            versions.append({
+                "version": attempt["version"],
+                "child_online": bool(expected.intersection(online)) if isinstance(online, list) else None,
+                "received_dps": sorted(received),
+            })
+        return {
+            "gateway_identified": bool(probe.get("gateway", {}).get("device_id")),
+            "address_resolved": bool(probe.get("probe_input", {}).get("host")),
+            "attempts": versions,
+        }
 
     async def handle_probe_openapi_status(call: ServiceCall):
         device_id = call.data["device_id"]
@@ -462,12 +488,12 @@ async def async_register_services(hass: HomeAssistant) -> None:
             source_dps=coordinator._status_sync_dps(),
         )
         return {
-            "device_id": lock_device_id,
             "status_summary": status_bundle.get("status_summary"),
-            "status_response": status_bundle.get("status_response"),
+            "success": status_bundle.get("status_response", {}).get("success") is True,
             "mapped_dps": {
                 dp_id: raw.hex()
                 for dp_id, raw in sorted(status_bundle.get("raw_dps", {}).items())
+                if dp_id in (9, 33, 36, 47) and len(raw) <= 4
             },
         }
 

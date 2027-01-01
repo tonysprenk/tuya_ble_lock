@@ -108,7 +108,7 @@ However, BLE locks only support **one active connection at a time**. This means:
 
 In practice this is rarely an issue — the integration automatically disconnects after 60 seconds of inactivity, and the app only connects briefly when you interact with it. PINs, fingerprints, and cards always work regardless of which controller is connected, since they are processed locally by the lock.
 
-For profiles with gateway sync enabled, Home Assistant prefers the Tuya gateway/cloud command path and listens to Tuya gateway status events. This avoids keeping a BLE session open for normal lock/unlock control and lets the Tuya app remain the other supported control surface.
+For the A1 Ultra-JM, Home Assistant uses cloud commands and polls for feedback. If gateway discovery fails, set the gateway virtual ID and private IPv4 address under **Configure**. A failed operation can leave the bolt position unknown. Check the physical door before relying on an uncertain state.
 
 ## Entities
 
@@ -124,14 +124,11 @@ Each lock creates the following entities:
 | Volume | `select` | Keypad sound level. Options vary by model (mute/normal or mute/low/normal/high). |
 | Auto-lock delay | `number` | Seconds before auto-lock engages. Only on models with passage mode. |
 | Refresh status | `button` | Force a BLE status refresh. |
-| UUID | `sensor` | Device UUID (diagnostic). |
-| Login key | `sensor` | BLE login key (diagnostic). |
-| Virtual ID | `sensor` | Device virtual ID (diagnostic). |
-| Auth key | `sensor` | Device auth key (diagnostic). |
+| UUID, login key, virtual ID, auth key | `sensor` | Configuration presence only (`configured` or `missing`). |
 
 Volume, auto-lock delay, and refresh are **configuration entities** — they appear on the device page but not on the default dashboard.
 
-Diagnostic sensors (UUID, login key, virtual ID, auth key) are hidden by default and only visible when "Show disabled entities" is enabled.
+Version 0.1.52 replaces raw credential states with presence indicators. Historical values and earlier backups may still contain secrets. Keep those private. The entry diagnostics include gateway reachability, status availability and the most recent command outcome without account or device identifiers.
 
 ## Lock Behaviour
 

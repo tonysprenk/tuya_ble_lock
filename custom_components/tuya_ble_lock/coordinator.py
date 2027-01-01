@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import re
 import struct
@@ -22,8 +21,11 @@ from .const import (
     CONF_TUYA_REGION,
     CONF_TUYA_ACCESS_ID,
     CONF_TUYA_ACCESS_SECRET,
+    CONF_GATEWAY_HOST,
+    CONF_GATEWAY_ID,
 )
 from .device_profiles import parse_dp_value
+from .gateway_config import find_gateway_host, is_lan_host
 from .tuya_cloud import (
     async_fetch_cloud_lock_bundle,
     async_fetch_openapi_status_bundle,
@@ -72,6 +74,15 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         self._session = session
         self._ble_device = ble_device
         self._op_lock = asyncio.Lock()
+        self._lan_busy = asyncio.Lock()
+        self._lan_retry_after = 0.0
+        self._lan_rediscover = False
+        self._lan_address_source = "unresolved"
+        self.lan_status = "not_checked"
+        self.last_command_status = "not_run"
+        self.last_api_code: int | None = None
+        self._motor_revision = 0
+        self.motor_reports = 0
         self._profile = profile
         self._idle_timer: asyncio.TimerHandle | None = None
         self._listener_task: asyncio.Task | None = None
@@ -103,11 +114,20 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
     def profile(self) -> dict:
         return self._profile
 
+    @property
+    def gateway_failures(self) -> int:
+        return self._gateway_lan_status_failures
+
+    @property
+    def lan_address_source(self) -> str:
+        return self._lan_address_source
+
     def _process_dp_reports(self, dps: list[dict]) -> None:
         """Update state from DP reports using profile's state_map."""
-        _LOGGER.debug("Processing %d DPs: %s", len(dps), [(dp["id"], dp["raw"].hex()) for dp in dps])
+        _LOGGER.debug("Processing %d DPs: %s", len(dps), [dp["id"] for dp in dps])
         state_map = self._profile.get("state_map", {})
         changed = False
+        motor_report = False
         for dp in dps:
             if dp.get("id") == 71 and self._is_older_dp71_report(bytes(dp["raw"])):
                 _LOGGER.debug("Ignoring older DP 71 status report for %s", self._entry.title)
@@ -121,11 +141,18 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             parse_type = mapping.get("parse", "raw_byte")
             if not key or key == "_ignore" or parse_type == "ignore":
                 continue
+            if key == "motor_state":
+                if bytes(dp["raw"]) not in (b"\x00", b"\x01"):
+                    continue
+                self.motor_reports += 1
+                motor_report = True
             new_val = parse_dp_value(dp["raw"], parse_type)
             if self.state.get(key) != new_val:
+                if key == "motor_state":
+                    self._motor_revision += 1
                 self.state[key] = new_val
                 changed = True
-        if changed:
+        if changed or motor_report:
             self.async_set_updated_data(self.state)
 
     def _is_older_dp71_report(self, raw: bytes) -> bool:
@@ -188,6 +215,22 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         except Exception as exc:
             _LOGGER.debug("Notification listener error: %s", exc)
         _LOGGER.debug("Notification listener stopped")
+
+    async def async_stop(self) -> None:
+        """Release long-lived tasks and callbacks before discarding the entry."""
+        self._cancel_gateway_lan_status_start()
+        self._cancel_gateway_status_listener_retry()
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+        await self.async_stop_ble_advertisement_listener()
+        await self.async_stop_gateway_lan_status_listener()
+        await self.async_stop_gateway_status_listener()
+        if self._listener_task is not None:
+            self._listener_task.cancel()
+            await asyncio.gather(self._listener_task, return_exceptions=True)
+            self._listener_task = None
+        await self._session.async_disconnect()
 
     async def _idle_disconnect(self) -> None:
         """Disconnect after idle timeout."""
@@ -260,7 +303,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             except UpdateFailed:
                 _LOGGER.debug("Poll: BLE connect failed, returning stale state")
             except Exception as exc:
-                _LOGGER.warning("Poll error: %s", exc)
+                _LOGGER.warning("Poll error: %s", _safe_exception_message(exc))
             finally:
                 if opened_connection:
                     await self._session.async_disconnect()
@@ -547,8 +590,8 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         self._gateway_lan_status_start_handle = None
         if self._gateway_lan_status_task and not self._gateway_lan_status_task.done():
             return
-        self._gateway_lan_status_task = self.hass.async_create_task(
-            self._gateway_lan_status_loop()
+        self._gateway_lan_status_task = self._entry.async_create_background_task(
+            self.hass, self._gateway_lan_status_loop(), "tuya_ble_lock_gateway_lan_listener"
         )
         _LOGGER.info("Tuya gateway LAN status listener started for %s", self._entry.title)
 
@@ -597,56 +640,60 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         return max(transport_timeout + 1.0, 2.0)
 
     async def _async_refresh_status_from_gateway_lan(self) -> bool:
-        if not self._gateway_lan_status_listener_enabled():
+        # The coordinator poll and fast listener must not compete for a gateway socket.
+        if not self._gateway_lan_status_listener_enabled() or self._lan_busy.locked():
             return False
+        if time.monotonic() < self._lan_retry_after:
+            return False
+        async with self._lan_busy:
+            try:
+                return await self._async_read_lan_once()
+            except Exception as exc:
+                self._lan_failure("read_error")
+                _LOGGER.debug("Gateway status read failed (%s)", type(exc).__name__)
+                return False
 
+    def _lan_failure(self, reason: str) -> None:
+        self.lan_status = reason
+        self._gateway_lan_status_failures += 1
+        if self._gateway_lan_status_failures >= 3 or self._gateway_lan_status_config is None:
+            self._gateway_lan_status_config = None
+            self._lan_rediscover = True
+            self._lan_retry_after = time.monotonic() + GATEWAY_LAN_STATUS_RESOLVE_RETRY_SECONDS
+
+    async def _async_read_lan_once(self) -> bool:
         source_dps = self._status_sync_dps()
         if not source_dps:
             return False
 
         config = await self._async_get_gateway_lan_status_config()
         if not config:
+            self._lan_failure("unresolved")
             return False
 
-        try:
-            result = await asyncio.wait_for(
-                self.hass.async_add_executor_job(
-                    self._read_gateway_lan_status,
-                    config,
-                    source_dps,
-                ),
-                timeout=self._gateway_lan_status_read_timeout_seconds(config),
-            )
-        except Exception as exc:
-            self._gateway_lan_status_failures += 1
-            if self._gateway_lan_status_failures >= 3:
-                self._gateway_lan_status_config = None
-            _LOGGER.debug(
-                "Tuya gateway LAN status refresh failed for %s: %s",
-                self._entry.title,
-                exc,
-            )
-            return False
-
+        result = await asyncio.wait_for(
+            self.hass.async_add_executor_job(self._read_gateway_lan_status, config, source_dps),
+            timeout=self._gateway_lan_status_read_timeout_seconds(config),
+        )
         reports = result.get("dps") if isinstance(result, dict) else None
         if not reports:
-            self._gateway_lan_status_failures += 1
-            if self._gateway_lan_status_failures >= 3:
-                self._gateway_lan_status_config = None
-            _LOGGER.debug(
-                "Tuya gateway LAN status refresh returned no DPs for %s: %s",
-                self._entry.title,
-                result,
-            )
+            if isinstance(result, dict) and result.get("child_online") is not None:
+                # A valid child list does not guarantee a current bolt position.
+                self.lan_status = "online_no_status" if result["child_online"] else "child_offline"
+                self._gateway_lan_status_failures = 0
+                self._lan_retry_after = time.monotonic() + 10
+            else:
+                self._lan_failure("no_status")
             return False
 
+        self.lan_status = "status_received"
         self._gateway_lan_status_failures = 0
         self._process_dp_reports(reports)
         _LOGGER.debug(
             "Refreshed LAN gateway status for %s from cid=%s: %s",
             self._entry.title,
             result.get("cid"),
-            [(dp["id"], bytes(dp["raw"]).hex()) for dp in reports],
+            [dp["id"] for dp in reports],
         )
         return True
 
@@ -675,11 +722,8 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
 
         from .tuya_lan_probe import (
             _async_fetch_mobile_inventory,
-            _is_private_ipv4_host,
-            async_get_private_ipv4_networks,
             child_cid_candidates,
             extract_lan_details,
-            scan_tuya_lan_ports,
             select_gateway_candidate,
         )
 
@@ -696,30 +740,31 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         gateway_device = select_gateway_candidate(
             device_id,
             devices,
-            explicit_gateway_id=lock_cfg.get("gateway_device_id"),
+            explicit_gateway_id=self._entry.options.get(CONF_GATEWAY_ID),
         )
         lock_details = extract_lan_details(lock_device)
         gateway_details = extract_lan_details(gateway_device)
 
-        gateway_id = str(lock_cfg.get("gateway_device_id") or gateway_details["device_id"] or "").strip()
-        local_key = str(
-            lock_cfg.get("gateway_local_key")
-            or gateway_details["local_key"]
-            or lock_details["local_key"]
-            or ""
-        ).strip()
-        host = str(lock_cfg.get("gateway_lan_host") or gateway_details["host"] or "").strip()
-        if host and not _is_private_ipv4_host(host):
-            _LOGGER.debug("Ignoring non-LAN Tuya gateway host for %s: %s", self._entry.title, host)
+        gateway_id = gateway_details["device_id"]
+        local_key = gateway_details["local_key"] or lock_details["local_key"]
+        if not gateway_id or not local_key:
+            return None
+
+        # A saved address is a hint. After failures, search for the same ID,
+        # even when DHCP has reassigned the old address to another device.
+        host = self._entry.options.get(CONF_GATEWAY_HOST) or gateway_details["host"]
+        if not is_lan_host(host):
             host = ""
-
+        discovered = ""
+        if self._lan_rediscover or not host:
+            discovered = await self.hass.async_add_executor_job(find_gateway_host, gateway_id)
+            host = discovered or host
         if not host:
-            networks = await async_get_private_ipv4_networks(self.hass)
-            discovery = await self.hass.async_add_executor_job(scan_tuya_lan_ports, networks)
-            candidates = discovery.get("candidates") if isinstance(discovery, dict) else None
-            if candidates:
-                host = candidates[0]["host"]
-
+            return None
+        self._lan_address_source = "discovery" if host == discovered else (
+            "options" if self._entry.options.get(CONF_GATEWAY_HOST) else "metadata"
+        )
+        self._lan_rediscover = False
         child_cids = child_cid_candidates(
             device_id,
             explicit_child_cid=str(lock_cfg.get("gateway_child_cid") or ""),
@@ -727,23 +772,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             node_id=lock_details["node_id"],
         )
 
-        if not gateway_id or not host or not local_key:
-            _LOGGER.debug(
-                "Cannot resolve Tuya gateway LAN status for %s: gateway_id=%s host=%s local_key_present=%s",
-                self._entry.title,
-                bool(gateway_id),
-                host or "<missing>",
-                bool(local_key),
-            )
-            return None
-
-        _LOGGER.info(
-            "Resolved Tuya gateway LAN status for %s: gateway=%s host=%s child_cids=%s",
-            self._entry.title,
-            gateway_id,
-            host,
-            list(child_cids),
-        )
+        _LOGGER.debug("Resolved local gateway for %s", self._entry.title)
         return {
             "gateway_id": gateway_id,
             "host": host,
@@ -945,24 +974,12 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             _LOGGER.debug(
                 "Refreshed cloud check-code DPs for %s: %s",
                 self._entry.title,
-                [(dp_id, raw.hex()) for dp_id, raw in cloud_dps.items()],
+                sorted(cloud_dps),
             )
             self._cloud_check_payloads.update(cloud_dps)
             self.raw_dps.update(cloud_dps)
             self._last_cloud_refresh_at = time.monotonic()
 
-        if self._lock_cfg().get("log_cloud_identity_debug"):
-            _LOGGER.warning(
-                "Cloud identity debug for %s: device keys=%s decoded_dp_hex=%s",
-                self._entry.title,
-                cloud_bundle.get("device_info_keys"),
-                cloud_bundle.get("decoded_dp_hex"),
-            )
-            _LOGGER.warning(
-                "Cloud identity debug device object for %s: %s",
-                self._entry.title,
-                json.dumps(cloud_bundle.get("device_info", {}), sort_keys=True, default=str),
-            )
 
     async def _async_refresh_status_from_cloud(self) -> bool:
         source_dps = self._status_sync_dps()
@@ -1007,7 +1024,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         _LOGGER.debug(
             "Refreshed mobile cloud status DPs for %s: %s",
             self._entry.title,
-            [(dp_id, raw.hex()) for dp_id, raw in cloud_dps.items()],
+            sorted(cloud_dps),
         )
         return True
 
@@ -1047,8 +1064,8 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         _LOGGER.debug(
             "OpenAPI status for %s: codes=%s mapped=%s",
             self._entry.title,
-            status_bundle.get("status_summary"),
-            [(dp_id, raw.hex()) for dp_id, raw in raw_dps.items()],
+            [code for code, _ in status_bundle.get("status_summary", [])],
+            sorted(raw_dps),
         )
         if not raw_dps:
             return False
@@ -1130,7 +1147,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         if not pair_payload:
             return
 
-        _LOGGER.warning("Sending DP70 pair/add payload (%d bytes): %s", len(pair_payload), pair_payload.hex())
+        _LOGGER.debug("Sending DP70 pair/add payload (%d bytes)", len(pair_payload))
         try:
             dp = await self._session.async_send_dp_raw(70, pair_payload)
         except Exception as exc:
@@ -1143,21 +1160,26 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
 
         raw = bytes(dp["raw"])
         return_code = raw[-1] if raw else None
-        _LOGGER.warning("DP70 pair/add response: %s (return=%s)", raw.hex(), return_code)
+        _LOGGER.debug("DP70 pair/add response code: %s", return_code)
+
+    def _gateway_failure(self, reason: str) -> bool:
+        """A missing response is not evidence that a command was never delivered."""
+        self.last_command_status = reason
+        if not self._gateway_control_fallback_on_unconfirmed():
+            raise UpdateFailed(f"Tuya gateway command failed ({reason}). No automatic retry.")
+        _LOGGER.warning("Gateway command failed (%s)", reason)
+        return False
 
     async def _async_send_gateway_lock_action(self, *, action_unlock: bool) -> bool:
-        """Send a lock action through the Tuya gateway/mobile cloud path."""
+        """Send a single operation and require a separate confirmation."""
+        self.last_api_code = None
         credentials = self._cloud_credentials()
-        if not credentials:
-            _LOGGER.warning("Cannot send Tuya gateway lock command for %s: cloud credentials are missing", self._entry.title)
-            return False
-
         device_id = self._device_id_from_virtual_id()
-        if not device_id:
-            _LOGGER.warning("Cannot send Tuya gateway lock command for %s: device id is missing", self._entry.title)
-            return False
+        if not credentials or not device_id:
+            return self._gateway_failure("missing_configuration")
 
-        action_name = "unlock" if action_unlock else "lock"
+        self.last_command_status = "pending"
+        motor_revision = self._motor_revision
         access_id = credentials.get(CONF_TUYA_ACCESS_ID)
         access_secret = credentials.get(CONF_TUYA_ACCESS_SECRET)
         if access_id and access_secret:
@@ -1171,30 +1193,18 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
                     open_door=action_unlock,
                 )
             except Exception as exc:
-                _LOGGER.warning(
-                    "Tuya OpenAPI %s command failed for %s: %s",
-                    action_name,
-                    self._entry.title,
-                    _safe_exception_message(exc),
-                )
-                return False
+                _LOGGER.warning("Tuya door operation failed (%s)", type(exc).__name__)
+                return self._gateway_failure("transport_error")
 
-            if not result.get("success"):
-                _LOGGER.warning("Tuya OpenAPI %s command rejected for %s: %s", action_name, self._entry.title, result)
-                return False
-            if await self._async_wait_for_gateway_command_state(action_unlock=action_unlock):
-                return True
-            _LOGGER.warning(
-                "Tuya OpenAPI accepted %s command for %s but target state was not observed",
-                action_name,
-                self._entry.title,
-            )
-            if not self._gateway_control_fallback_on_unconfirmed():
-                raise UpdateFailed(
-                    f"Tuya OpenAPI accepted {action_name} command for {self._entry.title} "
-                    "but target state was not observed"
-                )
-            return False
+            if not isinstance(result, dict) or result.get("success") is not True:
+                code = result.get("code") if isinstance(result, dict) else None
+                if isinstance(code, (str, int)) and re.fullmatch(r"[0-9]{1,8}", str(code)):
+                    self.last_api_code = int(code)
+                return self._gateway_failure("api_rejected")
+            if result.get("result") is not True:
+                reason = "operation_rejected" if result.get("result") is False else "invalid_response"
+                return self._gateway_failure(reason)
+            return await self._async_verify_gateway_command(action_unlock, motor_revision)
 
         unlock_dp = self._get_unlock_dp()
         payload = self._build_unlock_payload(action_unlock=action_unlock)
@@ -1212,41 +1222,46 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
                 payload=payload,
             )
         except Exception as exc:
-            _LOGGER.warning(
-                "Tuya gateway %s command failed for %s: %s",
-                action_name,
-                self._entry.title,
-                _safe_exception_message(exc),
-            )
-            return False
+            _LOGGER.warning("Tuya mobile operation failed (%s)", type(exc).__name__)
+            return self._gateway_failure("transport_error")
 
-        if not result.get("success"):
-            _LOGGER.warning("Tuya gateway %s command rejected for %s: %s", action_name, self._entry.title, result)
-            return False
+        if not isinstance(result, dict) or result.get("success") is not True:
+            return self._gateway_failure("api_rejected")
+        if result.get("result") is False:
+            return self._gateway_failure("operation_rejected")
+        return await self._async_verify_gateway_command(action_unlock, motor_revision)
 
-        self.state["lock_state"] = not action_unlock
-        self.async_set_updated_data(self.state)
-        return True
-
-    async def _async_wait_for_gateway_command_state(self, *, action_unlock: bool) -> bool:
-        """Wait briefly until cloud status reflects a gateway command."""
+    async def _async_verify_gateway_command(self, action_unlock: bool, motor_revision: int) -> bool:
+        """Acknowledge delivery separately from a physical state change."""
+        self.last_command_status = "awaiting_confirmation"
         source_dps = self._status_sync_dps()
         deadline = time.monotonic() + self._gateway_control_verify_seconds()
+        require_motor = self._lock_cfg().get("motor_state_unlock_requires_command", False)
+
+        def observed(refreshed: bool) -> bool:
+            if require_motor:
+                # A repeat of the pre-command DP47 could be a cached cloud snapshot.
+                return (self._motor_revision > motor_revision
+                        and self.state.get("motor_state") is action_unlock)
+            return refreshed and self._command_target_matches_state(action_unlock=action_unlock) is True
+
         while True:
-            await self._async_refresh_status_from_openapi(source_dps)
-            matched = self._command_target_matches_state(action_unlock=action_unlock)
-            if matched is True:
-                self.async_set_updated_data(self.state)
-                return True
+            if observed(False):
+                break
+            refreshed = await self._async_refresh_status_from_openapi(source_dps)
+            if observed(refreshed):
+                break
             if time.monotonic() >= deadline:
                 if self._gateway_control_verify_mobile_fallback():
-                    if await self._async_refresh_status_from_mobile_cloud(source_dps):
-                        matched = self._command_target_matches_state(action_unlock=action_unlock)
-                        if matched is True:
-                            self.async_set_updated_data(self.state)
-                            return True
-                return False
-            await asyncio.sleep(1)
+                    refreshed = await self._async_refresh_status_from_mobile_cloud(source_dps)
+                    if observed(refreshed):
+                        break
+                return self._gateway_failure("unconfirmed")
+            await asyncio.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+
+        self.last_command_status = "confirmed"
+        self.async_set_updated_data(self.state)
+        return True
 
     def _command_target_matches_state(self, *, action_unlock: bool) -> bool | None:
         motor_state = self.state.get("motor_state")
@@ -1333,7 +1348,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         self.raw_dps.pop(unlock_dp, None)
         payload = self._build_unlock_payload(action_unlock=action_unlock)
         action_name = "unlock" if action_unlock else "lock"
-        _LOGGER.debug("Sending %s command (DP %d RAW, %d bytes): %s", action_name, unlock_dp, len(payload), payload.hex())
+        _LOGGER.debug("Sending %s command (DP %d, %d bytes)", action_name, unlock_dp, len(payload))
         try:
             await self._session.async_send_dp_fire_and_forget(unlock_dp, 0, payload)
         except Exception as exc:
