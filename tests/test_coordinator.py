@@ -622,6 +622,90 @@ class TuyaBLELockCoordinatorTest(unittest.TestCase):
             self.assertIsNone(coordinator.confirmation_ms)
         asyncio.run(scenario())
 
+    async def timed_out_cloud_unlock(self, initial=False):
+        coordinator, session = self.make_strict_gateway()
+        coordinator._cloud_only = True
+        coordinator._process_dp_reports([{"id": 47, "raw": bytes([initial])}], source="openapi")
+        coordinator._async_refresh_status_from_openapi = AsyncMock(return_value=False)
+        with patch.object(self.coordinator_module, "async_operate_openapi_door",
+                          AsyncMock(return_value={"success": True, "result": True})) as operation:
+            with self.assertRaises(FakeUpdateFailed):
+                await coordinator.async_unlock()
+            operation.assert_awaited_once()
+        self.assertEqual(coordinator.last_command_status, "unconfirmed")
+        self.assertEqual(session.sent, [])
+        return coordinator
+
+    def test_delayed_transition_after_stale_locked_polls_no_retry(self):
+        async def scenario():
+            c = await self.timed_out_cloud_unlock()
+            c._command_started -= 17
+            def snapshot(value):
+                c._process_dp_reports([{"id": 47, "raw": bytes([value])}], source="openapi")
+            snapshot(False)
+            snapshot(False)
+            self.assertTrue(c.locked_snapshot_uncertain)
+            snapshot(True)
+            self.assertEqual(c.last_command_status, "unconfirmed")
+            snapshot(True)
+            self.assertEqual(c.last_command_status, "confirmed")
+            self.assertEqual(c.late_confirmation_report, c.motor_reports)
+            self.assertGreaterEqual(c.confirmation_ms, 17000)
+            self.assertFalse(c.awaiting_motor)
+            self.assertEqual(c.confirmation_source, "openapi")
+            snapshot(True)
+            self.assertNotEqual(c.late_confirmation_report, c.motor_reports)
+        asyncio.run(scenario())
+
+    def test_late_feedback_expires_and_repeated_values_never_unlock(self):
+        async def scenario():
+            for initial, delay in ((False, 46), (True, 16)):
+                c = await self.timed_out_cloud_unlock(initial)
+                c._command_started -= delay
+                for _ in range(3):
+                    c._process_dp_reports([{"id": 47, "raw": b"\x01"}], source="openapi")
+                self.assertEqual(c.last_command_status, "unconfirmed")
+                self.assertEqual(c.late_confirmation_report, 0)
+        asyncio.run(scenario())
+
+    def test_superseding_or_rejected_operation_invalidates_old_confirmation(self):
+        async def scenario():
+            c = await self.timed_out_cloud_unlock()
+            with patch.object(self.coordinator_module, "async_operate_openapi_door",
+                              AsyncMock(return_value={"success": False})):
+                with self.assertRaises(FakeUpdateFailed):
+                    await c.async_lock()
+            for _ in range(2):
+                c._process_dp_reports([{"id": 47, "raw": b"\x01"}], source="openapi")
+            self.assertFalse(c.awaiting_motor)
+            self.assertEqual(c.late_confirmation_report, 0)
+            self.assertEqual(c.last_command_status, "api_rejected")
+        asyncio.run(scenario())
+
+    def test_report_log_confirms_only_new_event_and_stale_status_cannot_reverse_it(self):
+        async def scenario():
+            c = await self.timed_out_cloud_unlock(initial=True)
+            c._issued_ms -= 5000
+            cloud = sys.modules["custom_components.tuya_ble_lock.tuya_cloud"]
+            events = [(c._issued_ms, True), (c._issued_ms + 90000, True),
+                      (c._issued_ms + 100, True), (c._issued_ms + 10, False)]
+            with patch.object(cloud, "async_read_motor_log", AsyncMock(side_effect=events), create=True):
+                for _ in range(2):
+                    await c._async_read_dated_motor("report_log")
+                    self.assertTrue(c.awaiting_motor)
+                await c._async_read_dated_motor("report_log")
+                self.assertEqual(c.last_command_status, "confirmed")
+                self.assertEqual(c.confirmation_source, "report_log")
+                self.assertTrue(c._awaiting_snapshot)
+                await c._async_read_dated_motor("report_log")
+                c._process_dp_reports([{"id": 47, "raw": b"\x00"}], source="openapi")
+                self.assertTrue(c.state["motor_state"])
+                c._process_dp_reports([{"id": 47, "raw": b"\x01"}], source="openapi")
+                self.assertFalse(c._awaiting_snapshot)
+                c._process_dp_reports([{"id": 47, "raw": b"\x00"}], source="openapi")
+                self.assertFalse(c.state["motor_state"])
+        asyncio.run(scenario())
+
     def test_cloud_authority_ignores_stale_lan_and_bluetooth_motor_reports(self):
         async def scenario():
             coordinator, _ = self.make_strict_gateway()

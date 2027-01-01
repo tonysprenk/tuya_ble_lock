@@ -416,6 +416,53 @@ class TuyaCloudTest(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_motor_log_matches_device_code_time_and_latest_event(self):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+
+        async def scenario():
+            module = self.tuya_cloud
+            credentials = {"tuya_region": "eu", "tuya_access_id": "test", "tuya_access_secret": "fake"}
+            old = {"event_time": 1001, "code": "lock_motor_state", "value": False}
+            new = {**old, "event_time": 1002, "value": "true"}
+            for result, expected in (
+                ({"logs": [new, old]}, (1002, True)),
+                ({"list": [old]}, (1001, False)),
+                ({"logs": [new], "device_id": "other"}, None),
+                ({"logs": [new], "has_more": True}, None),
+                ({"logs": [{**new, "code": "other"}]}, None),
+                ({"logs": [{**new, "value": "1"}]}, None),
+                ({"logs": [{**new, "event_time": 1000}]}, None),
+                ({"logs": [new, {**new, "value": False}]}, None),
+                ({"logs": [{**new, "event_time": 10**18}]}, None),
+            ):
+                with patch.object(module.TuyaOpenAPIAsync, "_request",
+                                  AsyncMock(return_value={"success": True, "result": result})) as request:
+                    self.assertEqual(await module.async_read_motor_log(
+                        None, credentials, "test", 1000), expected)
+                    self.assertEqual(request.await_args.args, ("GET", "/v1.0/iot-03/devices/test/report-logs"))
+                    self.assertEqual(request.await_args.kwargs["params"]["codes"], "lock_motor_state")
+        asyncio.run(scenario())
+
+    def test_mobile_motor_boolean_preserves_false_and_requires_success(self):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+
+        async def scenario():
+            client = AsyncMock()
+            client.async_find_device_by_dev_id.return_value = {"gid": 1}
+            mobile = types.ModuleType("custom_components.tuya_ble_lock.mobile_session")
+            mobile.async_get_mobile_client = AsyncMock(return_value=client)
+            for raw, success, expected in (({"value": False}, True, bytes([0])),
+                                           (True, True, bytes([1])), (True, False, None),
+                                           ({"value": "AQ=="}, True, bytes([1]))):
+                client.async_get_device_dps.return_value = {"success": success, "result": {"47": raw}}
+                with patch.dict(sys.modules, {mobile.__name__: mobile}):
+                    result = await self.tuya_cloud.async_fetch_cloud_lock_bundle(
+                        None, "", "", "", "eu", "test", (47,))
+                self.assertEqual(result["raw_dps"].get(47), expected)
+        asyncio.run(scenario())
+
     def test_timestamped_shadow_only_reads_valid_motor_property(self):
         import asyncio
         from unittest.mock import AsyncMock, patch

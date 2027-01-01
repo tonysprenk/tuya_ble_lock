@@ -672,13 +672,22 @@ async def async_fetch_cloud_lock_bundle(
 
     for dp_id in source_dps:
         dp = result.get(str(dp_id))
+        if dp_id == 47:
+            if dp_resp.get("success") is not True:
+                continue
+            # Some mobile API versions return a native boolean rather than
+            # a base64-encoded byte. Never bool() a string such as "false".
+            motor = dp.get("value") if isinstance(dp, dict) else dp
+            if type(motor) is bool:
+                raw_dps[47] = bytes([motor])
+                continue
         if not isinstance(dp, dict):
             continue
         value = dp.get("value")
         if not value or not isinstance(value, str):
             continue
         try:
-            raw_dps[int(dp_id)] = base64.b64decode(value)
+            raw_dps[int(dp_id)] = base64.b64decode(value, validate=dp_id == 47)
         except Exception:
             _LOGGER.debug("Failed to decode cloud DP %s", dp_id)
     return {
@@ -690,17 +699,57 @@ async def async_fetch_cloud_lock_bundle(
     }
 
 
-async def async_read_motor_property(hass, credentials, device_id: str) -> tuple[int, bool] | None:
-    """Fetch only DP47 from the timestamped, read-only Tuya device shadow."""
+def _motor_client(hass, credentials) -> TuyaOpenAPIAsync:
     from .const import CONF_TUYA_ACCESS_ID, CONF_TUYA_ACCESS_SECRET, CONF_TUYA_REGION
 
-    client = TuyaOpenAPIAsync(
+    return TuyaOpenAPIAsync(
         async_get_clientsession(hass),
         region=credentials[CONF_TUYA_REGION],
         access_id=credentials[CONF_TUYA_ACCESS_ID],
         access_secret=credentials[CONF_TUYA_ACCESS_SECRET],
     )
-    response = await client._request(
+
+
+async def async_read_motor_log(hass, credentials, device_id: str, since: int) -> tuple[int, bool] | None:
+    """Read only the newest reported motor event, never a requested value."""
+    end = time.time_ns() // 1_000_000
+    if not 0 < since < end:
+        return None
+    response = await _motor_client(hass, credentials)._request(
+        "GET", f"/v1.0/iot-03/devices/{device_id}/report-logs",
+        params={"codes": "lock_motor_state", "end_time": end, "size": 20, "start_time": since},
+    )
+    if not isinstance(response, dict) or response.get("success") is not True:
+        return None
+    result = response.get("result")
+    if not isinstance(result, dict) or result.get("device_id", device_id) != device_id or result.get("has_more"):
+        return None
+    events = result.get("logs", result.get("list"))
+    if not isinstance(events, list):
+        return None
+    latest = None
+    for event in events:
+        if not isinstance(event, dict) or event.get("code") != "lock_motor_state":
+            continue
+        when, motor = event.get("event_time"), event.get("value")
+        if type(when) is not int or when > end:
+            return None
+        if when <= since:
+            continue
+        if type(motor) is str and motor in ("true", "false"):
+            motor = motor == "true"
+        if type(motor) is not bool:
+            return None
+        if latest and when == latest[0] and motor != latest[1]:
+            return None
+        if not latest or when > latest[0]:
+            latest = (when, motor)
+    return latest
+
+
+async def async_read_motor_property(hass, credentials, device_id: str) -> tuple[int, bool] | None:
+    """Fetch only DP47 from the timestamped, read-only Tuya device shadow."""
+    response = await _motor_client(hass, credentials)._request(
         "GET", f"/v2.0/cloud/thing/{device_id}/shadow/properties",
         params={"codes": "lock_motor_state"},
     )

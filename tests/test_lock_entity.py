@@ -171,6 +171,44 @@ class TuyaBLELockEntityTest(unittest.TestCase):
             self.assertFalse(entity.is_unlocking)
         asyncio.run(scenario())
 
+    def test_timeout_and_delayed_confirmation_propagate_without_another_command(self):
+        async def scenario():
+            entity, c = self.make_strict_entity()
+            entity._cloud_motor = True
+            c.last_command_status = "unconfirmed"
+            c.locked_snapshot_uncertain = True
+            c.late_confirmation_report = 0
+            c.unlock_error = RuntimeError("unconfirmed")
+            await entity.async_unlock()
+            c.finish_unlock.set()
+            await entity._command_task
+            for motor in (False, False, True):
+                c.motor_reports += 1
+                c.state["motor_state"] = motor
+                entity._handle_coordinator_update()
+                self.assertIsNone(entity.is_locked)
+                self.assertFalse(entity.available)
+            c.motor_reports += 1
+            c.last_command_status = "confirmed"
+            c.late_confirmation_report = c.motor_reports
+            c.locked_snapshot_uncertain = False
+            entity._handle_coordinator_update()
+            self.assertTrue(entity.available)
+            self.assertFalse(entity.is_locked)
+            for _ in range(2):
+                c.motor_reports += 1
+                c.state["motor_state"] = False
+                entity._handle_coordinator_update()
+            self.assertTrue(entity.is_locked)
+            c.motor_reports += 1
+            c.state["motor_state"] = True
+            entity._handle_coordinator_update()
+            self.assertIsNone(entity.is_locked)
+            self.assertFalse(entity.available)
+            self.assertEqual((c.lock_count, c.unlock_count), (0, 1))
+            self.assertIsNone(entity._safety_relock_task)
+        asyncio.run(scenario())
+
     def test_unrelated_updates_are_not_new_motor_confirmations(self):
         entity, coordinator = self.make_strict_entity()
         entity._is_locked = None

@@ -41,6 +41,8 @@ DEFAULT_CHECK_CODE_SOURCE_DPS = (73, 71)
 # Keep command BLE sessions short so the Tuya app/gateway can reconnect quickly.
 IDLE_DISCONNECT_SECONDS = 10
 GATEWAY_STATUS_RETRY_SECONDS = 60
+# Limit correlation to this process and one acknowledged, recent request.
+MOTOR_FEEDBACK_WINDOW_SECONDS = 45
 GATEWAY_LAN_STATUS_RESOLVE_RETRY_SECONDS = 30
 GATEWAY_LAN_STATUS_FALLBACK_START_DELAY_SECONDS = 60
 
@@ -92,6 +94,18 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         self.confirmation_ms: int | None = None
         self._motor_revision = 0
         self.motor_reports = 0
+        self._motor_target: bool | None = None
+        self._motor_baseline: bool | None = None
+        self._last_event_ms = 0
+        self._last_event_value: bool | None = None
+        self._awaiting_snapshot = False
+        self._snapshot_conflict = False
+        self._late_candidate: str | None = None
+        self.late_confirmation_report = 0
+        self.locked_snapshot_uncertain = False
+        self._command_started = 0.0
+        self._issued_ms = 0
+        self._feedback_sources: set[str] = set()
         self._profile = profile
         self._idle_timer: asyncio.TimerHandle | None = None
         self._listener_task: asyncio.Task | None = None
@@ -131,6 +145,48 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
     def lan_address_source(self) -> str:
         return self._lan_address_source
 
+    @property
+    def awaiting_motor(self) -> bool:
+        return (self._motor_target is not None
+                and time.monotonic() - self._command_started <= MOTOR_FEEDBACK_WINDOW_SECONDS)
+
+    def _track_cloud_motor(self, motor: bool, source: str) -> None:
+        """Correlate late feedback before publishing it to the entity."""
+        timestamped = source in ("shadow", "report_log")
+        if self.awaiting_motor:
+            self._feedback_sources.add(source)
+        if motor or (timestamped and not (self.awaiting_motor and self._motor_target)):
+            # After an unlock, old "locked" snapshots alone cannot re-secure
+            # the door. Require a transition or a new dated motor report.
+            self.locked_snapshot_uncertain = False
+        if not self.awaiting_motor or self.last_command_status not in ("unconfirmed", "timeout"):
+            return
+        if motor is not self._motor_target:
+            self._late_candidate = None
+            if timestamped:
+                self._motor_baseline = motor
+            return
+        if not timestamped:
+            # Delayed snapshots need both a known opposite starting position
+            # and two distinct reads. A repeated pre-command value never counts.
+            if self._motor_baseline is not (not motor):
+                return
+            if self._late_candidate != source:
+                self._late_candidate = source
+                return
+        self.late_confirmation_report = self.motor_reports
+        self._confirm_motor(source)
+
+    def _confirm_motor(self, source: str | None) -> None:
+        self.confirmation_source = source
+        self.confirmation_ms = round((time.monotonic() - self._command_started) * 1000)
+        self.last_command_status = "confirmed"
+        self._motor_target = None
+        self.locked_snapshot_uncertain = False
+        # A faster source may lead OpenAPI's cache. Wait for it to catch up
+        # before accepting a reversal from an undated snapshot.
+        self._awaiting_snapshot = self._cloud_only and source in ("shadow", "report_log", "mobile")
+
     def _process_dp_reports(self, dps: list[dict], *, source: str = "push") -> None:
         """Update state from DP reports using profile's state_map."""
         _LOGGER.debug("Processing %d DPs: %s", len(dps), [dp["id"] for dp in dps])
@@ -138,7 +194,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         changed = False
         motor_report = False
         for dp in dps:
-            if self._cloud_only and dp.get("id") == 47 and source not in ("openapi", "mobile", "shadow"):
+            if self._cloud_only and dp.get("id") == 47 and source not in ("openapi", "mobile", "shadow", "report_log"):
                 continue
             if dp.get("id") == 71 and self._is_older_dp71_report(bytes(dp["raw"])):
                 _LOGGER.debug("Ignoring older DP 71 status report for %s", self._entry.title)
@@ -155,8 +211,17 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             if key == "motor_state":
                 if bytes(dp["raw"]) not in (b"\x00", b"\x01"):
                     continue
+                motor = bool(dp["raw"][0])
+                if self._cloud_only and self._awaiting_snapshot and source in ("openapi", "mobile"):
+                    if motor is not self.state.get("motor_state"):
+                        self._snapshot_conflict = True
+                        continue
+                    if source == "openapi":
+                        self._awaiting_snapshot = False
                 self.motor_reports += 1
                 motor_report = True
+                if self._cloud_only:
+                    self._track_cloud_motor(motor, source)
             new_val = parse_dp_value(dp["raw"], parse_type)
             if self.state.get(key) != new_val:
                 if key == "motor_state":
@@ -302,10 +367,25 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         async with self._op_lock:
             if self._cloud_only:
                 before = self.motor_reports
+                self._snapshot_conflict = False
                 await self._async_refresh_status_from_cloud()
+                if (self.awaiting_motor or self.locked_snapshot_uncertain
+                        or (self._awaiting_snapshot and self.motor_reports == before)):
+                    await self._async_check_dated_motor()
+                if (self.motor_reports == before and self._snapshot_conflict
+                        and self.state.get("motor_state") is True
+                        and time.monotonic() - self._command_started <= MOTOR_FEEDBACK_WINDOW_SECONDS):
+                    # An older Locked snapshot cannot undo a recent verified
+                    # unlock. Keep checking without treating a cache lag as
+                    # a lost connection or counting it as a new confirmation.
+                    self._update_cloud_interval()
+                    return self.state
                 if self.motor_reports == before:
                     self._cloud_failures += 1
-                    self.update_interval = self._normal_interval
+                    if self._cloud_failures <= 3:
+                        self._update_cloud_interval()
+                    else:
+                        self.update_interval = self._normal_interval
                     raise UpdateFailed("Tuya did not supply a current motor reading")
                 self._cloud_failures = 0
                 self._update_cloud_interval()
@@ -1219,6 +1299,9 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
 
     async def _async_send_gateway_lock_action(self, *, action_unlock: bool) -> bool:
         """Send a single operation and require a separate confirmation."""
+        self._motor_target = None
+        self._late_candidate = None
+        self._feedback_sources.clear()
         self.last_api_code = None
         self.confirmation_source = None
         self.confirmation_ms = None
@@ -1233,6 +1316,11 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             self._fast_poll_until = self._command_started + 90
             self._update_cloud_interval()
         self._issued_ms = time.time_ns() // 1_000_000
+        self._motor_baseline = self.state.get("motor_state")
+        if self._cloud_only:
+            self._awaiting_snapshot = False
+            if action_unlock:
+                self.locked_snapshot_uncertain = True
         self._motor_event.clear()
         motor_revision = self._motor_revision
         access_id = credentials.get(CONF_TUYA_ACCESS_ID)
@@ -1286,9 +1374,43 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             return self._gateway_failure("operation_rejected")
         return await self._async_verify_gateway_command(action_unlock, motor_revision)
 
+    async def _async_read_dated_motor(self, source: str) -> bool:
+        """Use an authenticated event only if it was reported after this request."""
+        from . import tuya_cloud
+
+        args = self.hass, self._cloud_credentials(), self._device_id_from_virtual_id()
+        if source == "shadow":
+            report = await tuya_cloud.async_read_motor_property(*args)
+        else:
+            report = await tuya_cloud.async_read_motor_log(*args, self._issued_ms)
+        if report is None:
+            return False
+        when, motor = report
+        if max(self._issued_ms, self._last_event_ms) < when <= time.time_ns() // 1_000_000:
+            self._last_event_ms = when
+            self._last_event_value = motor
+            self._process_dp_reports([{"id": 47, "raw": bytes([motor])}], source=source)
+            # A fresh event may repeat the current value (e.g. user tapped
+            # again after the previous operation). It has its own timestamp.
+            if self.awaiting_motor and motor is self._motor_target:
+                self._motor_source = source
+                self._motor_event.set()
+            return True
+        return False
+
+    async def _async_check_dated_motor(self) -> None:
+        for source in ("shadow", "report_log"):
+            try:
+                async with asyncio.timeout(1.5):
+                    if await self._async_read_dated_motor(source) and not self.awaiting_motor:
+                        return
+            except Exception as exc:
+                _LOGGER.debug("Delayed motor check from %s failed (%s)", source, type(exc).__name__)
+
     async def _async_watch_motor(self, source: str, dps: tuple[int, ...]) -> None:
         """Read independently so a slow server never stalls faster motor feedback."""
-        delays = {"mobile": (0.25, 2, 4, 5), "shadow": (0.7, 2, 5), "openapi": (0,) + (1,) * 14}
+        delays = {"mobile": (0.25, 2, 4, 5), "shadow": (0.7, 2, 5),
+                  "report_log": (1, 2, 4, 6), "openapi": (0,) + (1,) * 14}
         for delay in delays[source]:
             if delay:
                 await asyncio.sleep(delay)
@@ -1298,23 +1420,22 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
                 elif source == "openapi":
                     await self._async_refresh_status_from_openapi(dps)
                 else:
-                    from .tuya_cloud import async_read_motor_property
-
-                    report = await async_read_motor_property(
-                        self.hass, self._cloud_credentials(), self._device_id_from_virtual_id()
-                    )
-                    if report is None:  # The Tuya project may not have this optional API.
+                    found = await self._async_read_dated_motor(source)
+                    if source == "shadow" and not found and not self._cloud_only:
                         return
-                    when, motor = report
-                    if self._issued_ms < when <= time.time_ns() // 1_000_000:
-                        self._process_dp_reports([{"id": 47, "raw": bytes([motor])}], source="shadow")
             except Exception as exc:
                 _LOGGER.debug("Motor check from %s failed (%s)", source, type(exc).__name__)
 
     async def _async_wait_for_motor(self, action_unlock: bool, revision: int, dps: tuple[int, ...]) -> bool:
         """Only accept a transition during this operation, never a repeated snapshot."""
         def matches():
-            return self._motor_revision > revision and self.state.get("motor_state") is action_unlock
+            if self.state.get("motor_state") is not action_unlock:
+                return False
+            if self._cloud_only:
+                if self._last_event_ms > self._issued_ms and self._last_event_value is action_unlock:
+                    return True
+                return self._motor_revision > revision and self._motor_baseline is (not action_unlock)
+            return self._motor_revision > revision
 
         if matches():
             return True
@@ -1327,6 +1448,8 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         sources = []
         if self._lock_cfg().get("openapi_status_sync"):
             sources.extend(("openapi", "shadow"))
+            if self._cloud_only:
+                sources.append("report_log")
         if self._gateway_control_verify_mobile_fallback():
             sources.append("mobile")
         workers = [asyncio.create_task(self._async_watch_motor(source, dps)) for source in sources]
@@ -1349,6 +1472,8 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         self.last_command_status = "awaiting_confirmation"
         source_dps = self._status_sync_dps()
         if self._lock_cfg().get("motor_state_unlock_requires_command", False):
+            if self._cloud_only:
+                self._motor_target = action_unlock
             if not await self._async_wait_for_motor(action_unlock, motor_revision, source_dps):
                 return self._gateway_failure("unconfirmed")
             self.confirmation_source = self._motor_source
@@ -1366,8 +1491,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
                     return self._gateway_failure("unconfirmed")
                 await asyncio.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
 
-        self.confirmation_ms = round((time.monotonic() - self._command_started) * 1000)
-        self.last_command_status = "confirmed"
+        self._confirm_motor(self.confirmation_source)
         self.async_set_updated_data(self.state)
         return True
 

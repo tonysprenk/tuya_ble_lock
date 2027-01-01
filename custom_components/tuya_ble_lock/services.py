@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 
 import voluptuous as vol
 
@@ -488,7 +490,27 @@ async def async_register_services(hass: HomeAssistant) -> None:
             status_code_map=coordinator._gateway_status_code_map(),
             source_dps=coordinator._status_sync_dps(),
         )
+        freshness = {}
+        if getattr(coordinator, "_cloud_only", False):
+            from .tuya_cloud import async_read_motor_log, async_read_motor_property
+
+            # Diagnostic reads never feed the entity or satisfy a command.
+            since = time.time_ns() // 1_000_000 - 1_800_000
+            for source, read in (("shadow", async_read_motor_property), ("report_log", async_read_motor_log)):
+                try:
+                    async with asyncio.timeout(3):
+                        args = (since,) if source == "report_log" else ()
+                        report = await read(hass, credentials, lock_device_id, *args)
+                    if report:
+                        when, motor = report
+                        freshness[source] = {
+                            "age_seconds": (time.time_ns() // 1_000_000 - when) // 1000,
+                            "matches_status": bytes([motor]) == status_bundle["raw_dps"].get(47),
+                        }
+                except Exception as exc:
+                    _LOGGER.debug("Motor diagnostic %s failed (%s)", source, type(exc).__name__)
         return {
+            "motor_freshness": freshness,
             "status_summary": status_bundle.get("status_summary"),
             "success": status_bundle.get("status_response", {}).get("success") is True,
             "mapped_dps": {

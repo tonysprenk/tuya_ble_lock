@@ -47,6 +47,7 @@ class TuyaBLELock(TuyaBLELockEntity, LockEntity, RestoreEntity):
         profile = getattr(runtime_data, "profile", {}) if runtime_data else {}
         self._lock_cfg = profile.get("entities", {}).get("lock", {})
         self._strict_motor = bool(self._lock_cfg.get("motor_state_unlock_requires_command"))
+        self._cloud_motor = bool(self._lock_cfg.get("cloud_motor_status_only"))
         self._seen_motor_reports = 0
         self._removing = False
         if self._strict_motor:
@@ -61,6 +62,14 @@ class TuyaBLELock(TuyaBLELockEntity, LockEntity, RestoreEntity):
         if self.is_locked is None:
             return "mdi:lock-question"
         return "mdi:lock" if self.is_locked else "mdi:lock-open"
+
+    @property
+    def available(self) -> bool:
+        # HomeKit ignores an "unknown" update and can keep displaying a
+        # previous Locked state. Withdraw an unverified position instead.
+        if self._cloud_motor and self._is_locked is None and not (self._locking or self._unlocking):
+            return False
+        return super().available
 
     @property
     def is_locked(self) -> bool | None:
@@ -165,7 +174,7 @@ class TuyaBLELock(TuyaBLELockEntity, LockEntity, RestoreEntity):
                 await asyncio.sleep(LOCK_COMMAND_SAFETY_RELOCK_POLL_SECONDS)
                 if self._command_in_progress() or self._locking:
                     continue
-                if self._is_locked:
+                if self._is_locked is not False:
                     continue
                 _LOGGER.warning(
                     "Re-locking %s because it reopened within %ds of a lock command",
@@ -408,6 +417,24 @@ class TuyaBLELock(TuyaBLELockEntity, LockEntity, RestoreEntity):
                 super()._handle_coordinator_update()
                 return
             self._seen_motor_reports = sequence
+            if self._cloud_motor:
+                motor = self.coordinator.state.get("motor_state")
+                if (sequence == self.coordinator.late_confirmation_report
+                        and self.coordinator.last_command_status == "confirmed"):
+                    # This exact update is tied to an acknowledged request.
+                    # Never replay a command or start a new actuator task here.
+                    self._is_locked = not motor
+                    self._clear_external_state_candidate()
+                    super()._handle_coordinator_update()
+                    return
+                if ((motor is True and self._is_locked is not False)
+                        or (motor is False and self.coordinator.locked_snapshot_uncertain)):
+                    # Contradictory unsolicited feedback cannot assert either
+                    # position. Never retain a potentially false Locked state.
+                    self._is_locked = None
+                    self._clear_external_state_candidate()
+                    super()._handle_coordinator_update()
+                    return
         locked, source = self._coordinator_locked_state()
         if locked is not None:
             self._apply_external_locked_state(locked, source)

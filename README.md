@@ -13,13 +13,15 @@
 
 A [Home Assistant](https://www.home-assistant.io/) custom integration for controlling Tuya-based BLE smart door locks. Local-only profiles use cloud credentials during setup to fetch encryption keys. Profiles with gateway status, cloud commands, or rotating check codes can also use Tuya cloud services during normal operation.
 
-## Command verification and the A1 Ultra-JM (0.1.54)
+## Command verification and the A1 Ultra-JM (0.1.55)
 
 The A1 Ultra-JM uses Tuya cloud reports for bolt position. The gateway still connects the lock to Tuya. Its cached LAN readings can be stale and are used for diagnostics only. Under **Settings → Devices & services → Tuya BLE Lock → Configure**, both gateway fields are optional. The diagnostic service can use an explicit private IPv4 address or virtual ID if discovery is blocked.
 
-A cloud acknowledgement alone cannot confirm movement. During a command, Home Assistant checks Tuya OpenAPI, mobile status and the optional timestamped motor property concurrently. It accepts a fresh motor transition without waiting for slower reads. No additional device commands are sent by these checks.
+A cloud acknowledgement alone cannot confirm movement. The integration checks OpenAPI, mobile status and, where available, Tuya's time-stamped motor property and report log. A fresh motor transition or a new matching motor event can confirm the operation. The first matching source can finish without waiting for slower reads.
 
-After a timeout, the physical position can be unknown. The control remains available while Tuya can be reached. Two fresh locked reports restore the locked state. An unsolicited motor report cannot mark this model unlocked. Check the physical door before relying on an uncertain state. Avoid repeating a command while verification is pending.
+After the initial 15 seconds, the integration continues checking for late feedback for up to 45 seconds total from the request. It requires an acknowledged operation and either a new matching dated event or two matching reads after a change from the opposite position. A new request or restart cancels this association. The checks never repeat a door operation.
+
+If the position is uncertain, Home may show **No Response**. Check the physical bolt before relying on the door. Repeated old locked snapshots cannot resolve an unconfirmed unlock. An unsolicited motor report cannot mark this model unlocked, including after a restart. Two consistent locked readings can restore a verified locked position once the stale reading has been ruled out.
 
 Use **Download diagnostics** to check the gateway status, address source, and last command outcome. An online gateway can report a connected lock without providing its bolt position. The original diagnostic sensor IDs now show only whether a value is configured. Older history and backups can still contain sensitive values and should remain private.
 
