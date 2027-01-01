@@ -690,6 +690,37 @@ async def async_fetch_cloud_lock_bundle(
     }
 
 
+async def async_read_motor_property(hass, credentials, device_id: str) -> tuple[int, bool] | None:
+    """Fetch only DP47 from the timestamped, read-only Tuya device shadow."""
+    from .const import CONF_TUYA_ACCESS_ID, CONF_TUYA_ACCESS_SECRET, CONF_TUYA_REGION
+
+    client = TuyaOpenAPIAsync(
+        async_get_clientsession(hass),
+        region=credentials[CONF_TUYA_REGION],
+        access_id=credentials[CONF_TUYA_ACCESS_ID],
+        access_secret=credentials[CONF_TUYA_ACCESS_SECRET],
+    )
+    response = await client._request(
+        "GET", f"/v2.0/cloud/thing/{device_id}/shadow/properties",
+        params={"codes": "lock_motor_state"},
+    )
+    if not isinstance(response, dict) or response.get("success") is not True:
+        return None
+    result = response.get("result")
+    items = result.get("properties") if isinstance(result, dict) else None
+    if not isinstance(items, list):
+        return None
+    for item in items:
+        if not isinstance(item, dict) or item.get("code") != "lock_motor_state":
+            continue
+        if item.get("dp_id", 47) != 47:
+            continue
+        when, value = item.get("time"), item.get("value")
+        if type(when) is int and type(value) is bool:
+            return when, value
+    return None
+
+
 async def async_fetch_openapi_status_bundle(
     hass: HomeAssistant,
     *,

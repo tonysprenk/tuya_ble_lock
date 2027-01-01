@@ -15,6 +15,8 @@ async def async_get_config_entry_diagnostics(hass, entry) -> dict:
         "command": {
             "status": coordinator.last_command_status,
             "api_code": coordinator.last_api_code,
+            "confirmation_source": coordinator.confirmation_source,
+            "confirmation_ms": coordinator.confirmation_ms,
         },
         "valid_motor_reports": coordinator.motor_reports,
     }

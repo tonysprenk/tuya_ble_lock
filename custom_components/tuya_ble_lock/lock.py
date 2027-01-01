@@ -49,6 +49,7 @@ class TuyaBLELock(TuyaBLELockEntity, LockEntity, RestoreEntity):
         self._strict_motor = bool(self._lock_cfg.get("motor_state_unlock_requires_command"))
         self._seen_motor_reports = 0
         self._removing = False
+        self._confirmation_failed = False
         if self._strict_motor:
             self._is_locked = None  # The previous process cannot vouch for the current bolt.
 
@@ -65,6 +66,16 @@ class TuyaBLELock(TuyaBLELockEntity, LockEntity, RestoreEntity):
     @property
     def is_locked(self) -> bool | None:
         return self._is_locked
+
+    @property
+    def available(self) -> bool:
+        # HomeKit ignores UNKNOWN and leaves the previous "unlocking" target
+        # pending. Explicitly mark an unverified position unreachable until
+        # independent motor readings restore a known position.
+        return super().available and not (
+            self._confirmation_failed and self._is_locked is None
+            and not self._locking and not self._unlocking
+        )
 
     @property
     def is_locking(self) -> bool:
@@ -366,10 +377,12 @@ class TuyaBLELock(TuyaBLELockEntity, LockEntity, RestoreEntity):
                             getattr(self.coordinator, "last_command_status", "failed"))
         else:
             self._apply_command_success_state(action_name, target_locked)
+            self._confirmation_failed = self._strict_motor and self._is_locked is None
             completed = True
         finally:
             self._locking = self._unlocking = False
             if self._strict_motor and not completed:
+                self._confirmation_failed = True
                 self._is_locked = None
                 self._clear_external_state_candidate()
                 self._seen_motor_reports = self.coordinator.motor_reports

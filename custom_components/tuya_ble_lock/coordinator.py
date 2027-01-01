@@ -81,6 +81,11 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         self.lan_status = "not_checked"
         self.last_command_status = "not_run"
         self.last_api_code: int | None = None
+        self._motor_event = asyncio.Event()
+        self._lan_wake = asyncio.Event()
+        self._motor_source = None
+        self.confirmation_source: str | None = None
+        self.confirmation_ms: int | None = None
         self._motor_revision = 0
         self.motor_reports = 0
         self._profile = profile
@@ -122,7 +127,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
     def lan_address_source(self) -> str:
         return self._lan_address_source
 
-    def _process_dp_reports(self, dps: list[dict]) -> None:
+    def _process_dp_reports(self, dps: list[dict], *, source: str = "push") -> None:
         """Update state from DP reports using profile's state_map."""
         _LOGGER.debug("Processing %d DPs: %s", len(dps), [dp["id"] for dp in dps])
         state_map = self._profile.get("state_map", {})
@@ -150,6 +155,8 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             if self.state.get(key) != new_val:
                 if key == "motor_state":
                     self._motor_revision += 1
+                    self._motor_source = source
+                    self._motor_event.set()
                 self.state[key] = new_val
                 changed = True
         if changed or motor_report:
@@ -624,7 +631,11 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
                 if refreshed or self._gateway_lan_status_config
                 else GATEWAY_LAN_STATUS_RESOLVE_RETRY_SECONDS
             )
-            await asyncio.sleep(sleep_seconds)
+            try:
+                await asyncio.wait_for(self._lan_wake.wait(), timeout=sleep_seconds)
+            except TimeoutError:
+                pass
+            self._lan_wake.clear()
 
     def _gateway_lan_status_read_timeout_seconds(self, config: dict[str, Any]) -> float:
         value = self._lock_cfg().get("gateway_lan_status_read_timeout_seconds")
@@ -643,7 +654,10 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
         # The coordinator poll and fast listener must not compete for a gateway socket.
         if not self._gateway_lan_status_listener_enabled() or self._lan_busy.locked():
             return False
-        if time.monotonic() < self._lan_retry_after:
+        checking = self.last_command_status == "awaiting_confirmation"
+        if time.monotonic() < self._lan_retry_after and not (
+            checking and self.lan_status == "online_no_status"
+        ):
             return False
         async with self._lan_busy:
             try:
@@ -688,7 +702,7 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
 
         self.lan_status = "status_received"
         self._gateway_lan_status_failures = 0
-        self._process_dp_reports(reports)
+        self._process_dp_reports(reports, source="lan")
         _LOGGER.debug(
             "Refreshed LAN gateway status for %s from cid=%s: %s",
             self._entry.title,
@@ -1019,7 +1033,8 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             return False
 
         self._process_dp_reports(
-            [{"id": dp_id, "raw": raw} for dp_id, raw in sorted(cloud_dps.items())]
+            [{"id": dp_id, "raw": raw} for dp_id, raw in sorted(cloud_dps.items())],
+            source="mobile",
         )
         _LOGGER.debug(
             "Refreshed mobile cloud status DPs for %s: %s",
@@ -1071,7 +1086,8 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             return False
 
         self._process_dp_reports(
-            [{"id": dp_id, "raw": raw} for dp_id, raw in sorted(raw_dps.items())]
+            [{"id": dp_id, "raw": raw} for dp_id, raw in sorted(raw_dps.items())],
+            source="openapi",
         )
         return True
 
@@ -1173,12 +1189,17 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
     async def _async_send_gateway_lock_action(self, *, action_unlock: bool) -> bool:
         """Send a single operation and require a separate confirmation."""
         self.last_api_code = None
+        self.confirmation_source = None
+        self.confirmation_ms = None
         credentials = self._cloud_credentials()
         device_id = self._device_id_from_virtual_id()
         if not credentials or not device_id:
             return self._gateway_failure("missing_configuration")
 
         self.last_command_status = "pending"
+        self._command_started = time.monotonic()
+        self._issued_ms = time.time_ns() // 1_000_000
+        self._motor_event.clear()
         motor_revision = self._motor_revision
         access_id = credentials.get(CONF_TUYA_ACCESS_ID)
         access_secret = credentials.get(CONF_TUYA_ACCESS_SECRET)
@@ -1231,34 +1252,86 @@ class TuyaBLELockCoordinator(DataUpdateCoordinator):
             return self._gateway_failure("operation_rejected")
         return await self._async_verify_gateway_command(action_unlock, motor_revision)
 
+    async def _async_watch_motor(self, source: str, dps: tuple[int, ...]) -> None:
+        """Read independently so a slow server never stalls faster motor feedback."""
+        delays = {"mobile": (0.25, 2, 4, 5), "shadow": (0.7, 2, 5), "openapi": (0,) + (1,) * 14}
+        for delay in delays[source]:
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                if source == "mobile":
+                    await self._async_refresh_status_from_mobile_cloud(dps)
+                elif source == "openapi":
+                    await self._async_refresh_status_from_openapi(dps)
+                else:
+                    from .tuya_cloud import async_read_motor_property
+
+                    report = await async_read_motor_property(
+                        self.hass, self._cloud_credentials(), self._device_id_from_virtual_id()
+                    )
+                    if report is None:  # The Tuya project may not have this optional API.
+                        return
+                    when, motor = report
+                    if self._issued_ms < when <= time.time_ns() // 1_000_000:
+                        self._process_dp_reports([{"id": 47, "raw": bytes([motor])}], source="shadow")
+            except Exception as exc:
+                _LOGGER.debug("Motor check from %s failed (%s)", source, type(exc).__name__)
+
+    async def _async_wait_for_motor(self, action_unlock: bool, revision: int, dps: tuple[int, ...]) -> bool:
+        """Only accept a transition during this operation, never a repeated snapshot."""
+        def matches():
+            return self._motor_revision > revision and self.state.get("motor_state") is action_unlock
+
+        if matches():
+            return True
+        self._lan_wake.set()
+        timeout = self._gateway_control_verify_seconds()
+        if timeout == 0:
+            await self._async_refresh_status_from_openapi(dps)
+            return matches()
+        sources = []
+        if self._lock_cfg().get("openapi_status_sync"):
+            sources.extend(("openapi", "shadow"))
+        if self._gateway_control_verify_mobile_fallback():
+            sources.append("mobile")
+        workers = [asyncio.create_task(self._async_watch_motor(source, dps)) for source in sources]
+        try:
+            async with asyncio.timeout(timeout):
+                while not matches():
+                    self._motor_event.clear()
+                    await self._motor_event.wait()
+        except TimeoutError:
+            return False
+        finally:
+            # No delayed poll may confirm another command or overwrite newer data.
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+        return matches()
+
     async def _async_verify_gateway_command(self, action_unlock: bool, motor_revision: int) -> bool:
-        """Acknowledge delivery separately from a physical state change."""
+        """An acknowledgement is required before validating physical feedback."""
         self.last_command_status = "awaiting_confirmation"
         source_dps = self._status_sync_dps()
-        deadline = time.monotonic() + self._gateway_control_verify_seconds()
-        require_motor = self._lock_cfg().get("motor_state_unlock_requires_command", False)
-
-        def observed(refreshed: bool) -> bool:
-            if require_motor:
-                # A repeat of the pre-command DP47 could be a cached cloud snapshot.
-                return (self._motor_revision > motor_revision
-                        and self.state.get("motor_state") is action_unlock)
-            return refreshed and self._command_target_matches_state(action_unlock=action_unlock) is True
-
-        while True:
-            if observed(False):
-                break
-            refreshed = await self._async_refresh_status_from_openapi(source_dps)
-            if observed(refreshed):
-                break
-            if time.monotonic() >= deadline:
-                if self._gateway_control_verify_mobile_fallback():
-                    refreshed = await self._async_refresh_status_from_mobile_cloud(source_dps)
-                    if observed(refreshed):
-                        break
+        if self._lock_cfg().get("motor_state_unlock_requires_command", False):
+            if not await self._async_wait_for_motor(action_unlock, motor_revision, source_dps):
                 return self._gateway_failure("unconfirmed")
-            await asyncio.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+            self.confirmation_source = self._motor_source
+        else:
+            deadline = time.monotonic() + self._gateway_control_verify_seconds()
+            while True:
+                refreshed = await self._async_refresh_status_from_openapi(source_dps)
+                if refreshed and self._command_target_matches_state(action_unlock=action_unlock) is True:
+                    break
+                if time.monotonic() >= deadline:
+                    if self._gateway_control_verify_mobile_fallback():
+                        refreshed = await self._async_refresh_status_from_mobile_cloud(source_dps)
+                        if refreshed and self._command_target_matches_state(action_unlock=action_unlock) is True:
+                            break
+                    return self._gateway_failure("unconfirmed")
+                await asyncio.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
 
+        self.confirmation_ms = round((time.monotonic() - self._command_started) * 1000)
         self.last_command_status = "confirmed"
         self.async_set_updated_data(self.state)
         return True

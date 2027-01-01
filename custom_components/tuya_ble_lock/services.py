@@ -118,7 +118,8 @@ def _get_entry_and_data(hass: HomeAssistant, device_id: str) -> tuple:
     registry = dr.async_get(hass)
     device = registry.async_get(device_id)
     if device:
-        for entry_id in device.config_entries:
+        primary = getattr(device, "config_entry_id", None)
+        for entry_id in ((primary,) if primary else getattr(device, "config_entries", ())):
             entry = hass.config_entries.async_get_entry(entry_id)
             if entry and entry.domain == DOMAIN:
                 return entry, entry.runtime_data

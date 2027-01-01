@@ -572,6 +572,73 @@ class TuyaBLELockCoordinatorTest(unittest.TestCase):
                 self.assertEqual(session.sent, [])
         asyncio.run(scenario())
 
+    def test_motor_event_interrupts_slow_cloud_read_and_cancels_worker(self):
+        async def scenario():
+            coordinator, _ = self.make_strict_gateway()
+            coordinator._lock_cfg()["gateway_control_verify_seconds"] = 15
+            started = asyncio.Event()
+            stopped = asyncio.Event()
+            async def slow(dps):
+                started.set()
+                try:
+                    await asyncio.sleep(30)
+                finally:
+                    stopped.set()
+            coordinator._async_refresh_status_from_openapi = slow
+            coordinator._process_dp_reports([{"id": 47, "raw": b"\x00"}])
+            with patch.object(self.coordinator_module, "async_operate_openapi_door",
+                              AsyncMock(return_value={"success": True, "result": True})) as operation:
+                task = asyncio.create_task(coordinator.async_unlock())
+                await asyncio.wait_for(started.wait(), 1)
+                coordinator._process_dp_reports([{"id": 47, "raw": b"\x01"}], source="lan")
+                await asyncio.wait_for(task, 0.5)
+                operation.assert_awaited_once()
+            self.assertTrue(stopped.is_set())
+            self.assertEqual(coordinator.confirmation_source, "lan")
+            self.assertEqual(coordinator.last_command_status, "confirmed")
+        asyncio.run(scenario())
+
+    def test_stale_shadow_and_duplicate_lan_do_not_confirm_on_timeout(self):
+        async def scenario():
+            coordinator, _ = self.make_strict_gateway()
+            coordinator._lock_cfg()["gateway_control_verify_seconds"] = 0.85
+            coordinator._process_dp_reports([{"id": 47, "raw": b"\x00"}])
+            async def no_transition(dps):
+                coordinator._process_dp_reports([{"id": 47, "raw": b"\x00"}], source="lan")
+                return True
+            coordinator._async_refresh_status_from_openapi = no_transition
+            cloud = sys.modules["custom_components.tuya_ble_lock.tuya_cloud"]
+            with patch.object(cloud, "async_read_motor_property",
+                              AsyncMock(return_value=(1, True)), create=True) as read, \
+                    patch.object(self.coordinator_module, "async_operate_openapi_door",
+                                 AsyncMock(return_value={"success": True, "result": True})) as operation:
+                with self.assertRaises(FakeUpdateFailed):
+                    await coordinator.async_unlock()
+                read.assert_awaited_once()
+                operation.assert_awaited_once()
+            self.assertFalse(coordinator.state["motor_state"])
+            self.assertEqual(coordinator.last_command_status, "unconfirmed")
+            self.assertIsNone(coordinator.confirmation_source)
+            self.assertIsNone(coordinator.confirmation_ms)
+        asyncio.run(scenario())
+
+    def test_mobile_status_can_win_before_openapi_times_out(self):
+        async def scenario():
+            coordinator, _ = self.make_strict_gateway()
+            coordinator._lock_cfg().update({"gateway_control_verify_seconds": 15,
+                                            "gateway_control_verify_mobile_fallback": True})
+            coordinator._process_dp_reports([{"id": 47, "raw": b"\x01"}])
+            async def mobile(dps):
+                coordinator._process_dp_reports([{"id": 47, "raw": b"\x00"}], source="mobile")
+                return True
+            coordinator._async_refresh_status_from_mobile_cloud = mobile
+            coordinator._async_refresh_status_from_openapi = AsyncMock(return_value=False)
+            with patch.object(self.coordinator_module, "async_operate_openapi_door",
+                              AsyncMock(return_value={"success": True, "result": True})):
+                await asyncio.wait_for(coordinator.async_lock(), 1)
+            self.assertEqual(coordinator.confirmation_source, "mobile")
+        asyncio.run(scenario())
+
     def test_lan_listener_is_owned_by_entry_and_stopped(self):
         async def scenario():
             coordinator, session = self.make_strict_gateway()

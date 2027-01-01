@@ -416,6 +416,25 @@ class TuyaCloudTest(unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_timestamped_shadow_only_reads_valid_motor_property(self):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+
+        async def scenario():
+            module = self.tuya_cloud
+            credentials = {"tuya_region": "eu", "tuya_access_id": "test", "tuya_access_secret": "fake"}
+            item = {"time": 1000, "code": "lock_motor_state", "dp_id": 47, "value": False}
+            for override, expected in (({}, (1000, False)), ({"dp_id": 33}, None),
+                                       ({"value": "false"}, None), ({"time": None}, None)):
+                response = {"success": True, "result": {"properties": [{**item, **override}]}}
+                with patch.object(module.TuyaOpenAPIAsync, "_request",
+                                  AsyncMock(return_value=response)) as request:
+                    self.assertEqual(await module.async_read_motor_property(
+                        None, credentials, "test"), expected)
+                    request.assert_awaited_once_with("GET", "/v2.0/cloud/thing/test/shadow/properties",
+                                                    params={"codes": "lock_motor_state"})
+        asyncio.run(scenario())
+
     def test_missing_ticket_is_not_a_successful_operation(self):
         import asyncio
         from unittest.mock import AsyncMock
